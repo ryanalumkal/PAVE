@@ -172,7 +172,7 @@ On hardware:
 3. Watch `uo_out`, or feed data with WRITE_TX and read results with READ_RX. `TX_FULL`, `RX_NOT_EMPTY` and
    `RUNNING` on `uio[6:4]` report the status without an SPI transaction.
 
-See [Protocol programs](#protocol-programs) for which pins each program uses.
+See the protocol programs table above for which pins each program uses.
 
 ## External hardware
 

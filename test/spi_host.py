@@ -15,27 +15,26 @@ PIN_MOSI = 1
 PIN_MISO = 2
 PIN_SCK = 3
 
-# Command bytes are {op[3:0], arg[3:0]}
-CMD_STATUS = 0x00
-CMD_WRITE_IMEM = 0x10
-CMD_WRITE_TX = 0x20
-CMD_READ_RX = 0x30
-CMD_CTRL = 0x40
-
-CTRL_RUN = 1 << 0
-CTRL_STEP = 1 << 1
-CTRL_SM_RST = 1 << 2
-CTRL_FIFO_CLR = 1 << 3
-
-# Status byte: {running, tx_full, tx_empty, rx_full, rx_empty, tx_ovf, rx_udf, 1}
-ST_RUNNING = 1 << 7
-ST_TX_FULL = 1 << 6
-ST_TX_EMPTY = 1 << 5
-ST_RX_FULL = 1 << 4
-ST_RX_EMPTY = 1 << 3
-ST_TX_OVF = 1 << 2
-ST_RX_UDF = 1 << 1
-ST_MARKER = 1 << 0
+# Command, CTRL and status constants are shared with the ESP32 host (host/pioemu.py)
+from pioemu import (  # noqa: F401  (re-exported for the tests)
+    CMD_CTRL,
+    CMD_READ_RX,
+    CMD_STATUS,
+    CMD_WRITE_IMEM,
+    CMD_WRITE_TX,
+    CTRL_FIFO_CLR,
+    CTRL_RUN,
+    CTRL_SM_RST,
+    CTRL_STEP,
+    ST_MARKER,
+    ST_RUNNING,
+    ST_RX_EMPTY,
+    ST_RX_FULL,
+    ST_RX_UDF,
+    ST_TX_EMPTY,
+    ST_TX_FULL,
+    ST_TX_OVF,
+)
 
 # SCK half-period in clk cycles. The RTL oversamples SCK, so it needs >= 4 (SCK <= clk/8).
 HALF = 5

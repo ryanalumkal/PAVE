@@ -34,7 +34,9 @@ from pio_model import (
     coverage_report,
     disasm,
     encode,
+    ds,
     encode_mov,
+    od_drive,
 )
 
 UIO_OE_HOST = 0b0111_0100
@@ -68,6 +70,7 @@ def dut_state(dut):
         pins_oe=_int(s.pins_oe),
         isr_count=_int(s.isr_count),
         osr_count=_int(s.osr_count),
+        delay_cnt=_int(s.delay_cnt),
     )
 
 
@@ -93,8 +96,9 @@ class Scoreboard:
 
         problems = [f"{name}: model={exp:#04x} dut={act if act is None else hex(act)}"
                     for name, exp, act in expected.diff(got)]
-        if int(self.dut.uio_oe.value) != UIO_OE_HOST:
-            problems.append(f"uio_oe={int(self.dut.uio_oe.value):#04x}")
+        expected_oe = UIO_OE_HOST | (0x80 if od_drive(expected) else 0)
+        if int(self.dut.uio_oe.value) != expected_oe:
+            problems.append(f"uio_oe: model={expected_oe:#04x} dut={int(self.dut.uio_oe.value):#04x}")
         if int(self.dut.uio_out.value) & ~UIO_OE_HOST & 0xFF:
             problems.append(f"uio_out drives input pins: {int(self.dut.uio_out.value):#04x}")
         if problems:
@@ -156,13 +160,19 @@ async def release_reset(dut, model, rng, randomize_state):
             deposit(dut, model, name, interesting_byte(rng))
 
 
-async def clock_and_check(dut, model, sb, ui_in):
-    """Drive ui_in (caller is in the falling-edge half), clock once, compare."""
+async def clock_and_check(dut, model, sb, ui_in, uio7=None):
+    """Drive ui_in and uio_in[7] (caller is in the falling-edge half), clock once, compare.
+
+    uio7 defaults to the inverse of ui_in[0], so a read of pin 0 shows which source was used.
+    """
+    if uio7 is None:
+        uio7 = (~ui_in) & 1
     dut.ui_in.value = ui_in
+    dut.uio_in.value = 0x01 | (uio7 << 7)  # keep SPI cs_n high
     before = replace(model.state)
     await RisingEdge(dut.clk)
     await ReadOnly()
-    instr = model.step(ui_in)
+    instr = model.step(ui_in, uio7)
     sb.check(before, instr, ui_in)
 
 
@@ -176,7 +186,8 @@ def random_instr(rng, n):
         [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET],
         weights=[3, 2, 3, 3, 3, 3],
     )[0]
-    delay = rng.getrandbits(5)  # ignored by the RTL; randomized to prove that
+    # Mostly short or no delays so programs still make progress in 64 cycles
+    delay = ds(rng.choice([0, 0, 0, 1, rng.randrange(8)]), rng.choice([None, None, 0, 1]))
     count = rng.choice([0, rng.randint(1, 8), rng.randint(1, 8), rng.randint(9, 31)])
     if op == OP_JMP:
         return encode(OP_JMP, rng.randrange(8), rng.randrange(n), delay)
@@ -239,7 +250,7 @@ def keeps_pc_in_imem(model, word):
     for ui_in in (0x00, 0xFF):
         trial = PioModel(imem_depth=model.imem_depth, state=replace(model.state), imem=list(model.imem))
         trial.imem[model.state.pc] = word
-        trial.step(ui_in)
+        trial.step(ui_in, ~ui_in & 1)
         if trial.state.pc >= model.imem_depth:
             return False
     return True
@@ -263,6 +274,10 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
             for name in STATE_REGS:
                 if rng.random() < refill_p:
                     deposit(dut, model, name, interesting_byte(rng))
+        if model.state.delay_cnt:
+            # Nothing issues this cycle, so don't spend a word on it
+            await clock_and_check(dut, model, sb, interesting_byte(rng))
+            continue
         if pending is None:
             pending = next(words, None)
             if pending is None:

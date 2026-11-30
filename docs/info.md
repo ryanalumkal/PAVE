@@ -10,7 +10,8 @@ You can also include images in this folder and reference them in the markdown. E
 ## How it works
 
 This project is a small programmable I/O state machine inspired by the RP2040 PIO block. A host loads a short
-program into it, and the program then drives the GPIO pins to emulate a serial protocol such as UART.
+program into it over SPI, and the program then drives the GPIO pins to emulate a serial protocol. Ready-made
+programs for UART, SPI (controller and target) and I2C (controller and target) are described below.
 
 The state machine has:
 
@@ -19,20 +20,58 @@ The state machine has:
 - An 8-bit input shift register (ISR) and output shift register (OSR).
 - A 4-entry TX FIFO (host → state machine, read with `PULL`) and a 4-entry RX FIFO (state machine → host, written with `PUSH`).
 
-Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set (reserved), `[7:0]` arguments.
+Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]` arguments.
 
 | Opcode | Instruction | Summary |
 |--------|-------------|---------|
 | `000`  | `JMP`       | Jump always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y` |
-| `001`  | `WAIT`      | Stall until `ui_in[index]` matches the polarity |
+| `001`  | `WAIT`      | Stall until pin `index` matches the polarity |
 | `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / ISR / OSR into the ISR |
 | `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR |
 | `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags) |
 | `101`  | `MOV`       | Copy a source to a destination, optionally inverted or bit-reversed |
-| `110`  | `IRQ`       | Reserved (no-op) |
+| `110`  | `IRQ`       | Not implemented: executes as a no-op and advances the PC |
 | `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS |
 
+### Delay and side-set
+
+Bits `[12:8]` of every instruction are `{side_en, side_val, delay[2:0]}`:
+
+- `delay` (0–7) adds that many idle cycles after the instruction completes. A stalled instruction (a `WAIT` that
+  isn't satisfied, or a blocking `PUSH`/`PULL` on a full or empty FIFO) only starts its delay once it completes.
+- When `side_en` is set, `side_val` drives pin 1 (`uo_out[1]`) on the same cycle as the instruction. That's
+  typically SCL or SCK. Side-set still applies while the instruction is stalled, and it wins over the
+  instruction's own write to pin 1.
+
+This is how the protocol programs keep their bit timing in so few words. For example,
+`OUT PINS, 1 side 0 [4]` puts a data bit out with the clock low and holds it for 5 cycles.
+
+### Pins
+
 `ui_in` is the state machine's input pins (`WAIT`, `IN`, `MOV`). `uo_out` is its output pins (`SET`, `OUT`, `MOV`).
+`SET PINS` zero-extends its 5-bit immediate, so it also clears `uo_out[7:5]`. Use `OUT PINS` or `MOV PINS` to drive
+the upper pins.
+
+`uo_out` is always driven, because Tiny Tapeout's dedicated outputs have no output enable. For a line that has
+to both transmit and receive, such as I2C SDA or a single-wire UART, pin 0 can also be an open-drain pin on
+`uio[7]`:
+
+- Set `PINDIRS[0]` (`SET PINDIRS 1`, or `OUT PINDIRS`) to turn it on. Bits 7:1 of PINDIRS have no effect.
+- Writing pin 0 = 0 pulls `uio[7]` low. Writing pin 0 = 1 releases it, and an external pull-up takes it high.
+  `uio[7]` never drives high.
+- While `PINDIRS[0]` is set, reading pin 0 (`WAIT`, `IN PINS`, `MOV ... PINS`) returns the level of the `uio[7]`
+  line instead of `ui_in[0]`. The program sees the bus as it really is, including another device pulling it low.
+- `uo_out[0]` still shows the value written to pin 0.
+
+Set pin 0 high before setting `PINDIRS[0]`. Otherwise the line is pulled low for a cycle, because pins reset to 0.
+
+All pins reset to 0. Until a program sets them, outputs are low. For example, an SPI controller's `CS_N` looks
+asserted until the program's first `SET`.
+
+`ui_in` and `uio[7]` go straight into the state machine without synchronizers. Inputs from another clock domain
+can therefore be sampled while they change. The protocol programs tolerate a sample landing one cycle either
+way, but keep external signals well inside the bit timing.
+
 The `uio` pins are an SPI host interface, laid out as a standard SPI Pmod. The host uses it to load the program,
 write the TX FIFO, read the RX FIFO, and start or stop the state machine.
 
@@ -47,6 +86,7 @@ write the TX FIFO, read the RX FIFO, and start or stop the state machine.
 | `uio[4]` | out | `TX_FULL` |
 | `uio[5]` | out | `RX_NOT_EMPTY` |
 | `uio[6]` | out | `RUNNING` |
+| `uio[7]` | in/out | State machine pin 0, open drain (only while `PINDIRS[0]` is set) |
 
 SPI mode 0 (CPOL=0, CPHA=0), MSB first, single device. SCK is sampled on the system clock, so it must be at most
 `clk / 8` (about 6 MHz at 50 MHz; 5 MHz is a safe choice).
@@ -71,16 +111,59 @@ so reading `0x00` or `0xFF` means no device is responding. After reset the statu
 If `CS_N` rises in the middle of a byte, that partial byte is discarded. In a READ_RX, a byte is popped from the
 FIFO as soon as its first bit is clocked out, so aborting partway through a byte loses that byte.
 
+### Protocol programs
+
+[`host/pioemu.py`](../host/pioemu.py) contains six programs, an assembler, and the helpers that frame each
+program's FIFO data. It runs unchanged on CPython and MicroPython. Every program runs at one bit per 10 clock
+cycles, which is 5 MHz at a 50 MHz clock, and fits in the 16-word instruction memory.
+
+| Program | Words | Outputs | Inputs | Host writes (TX FIFO) | Host reads (RX FIFO) |
+|---------|-------|---------|--------|------------------------|----------------------|
+| `UART_TX` | 8 | `uo[0]` TX | | Data bytes | |
+| `UART_RX` | 9 | | `ui[0]` RX | | Received bytes |
+| `SPI_CONTROLLER` | 14 | `uo[0]` MOSI, `uo[1]` SCK, `uo[2]` CS_N | `ui[0]` MISO | `spi_frame(data)`: count − 1, then data | One byte read on MISO per byte sent |
+| `SPI_TARGET` | 11 | `uo[0]` MISO | `ui[0]` MOSI, `ui[1]` SCK, `ui[2]` CS_N | Reply bytes (0x00 when empty) | Bytes received on MOSI |
+| `I2C_CONTROLLER` | 15 | `uio[7]` SDA (open drain), `uo[1]` SCL | | `i2c_frame(writes, reads)`: bit count − 1, then the packed bitstream | Every bit sampled on SDA; `i2c_decode()` gives the ACKs and read data |
+| `I2C_TARGET` | 15 | `uio[7]` SDA (open drain) | `ui[1]` SCL | | Each received byte, address first |
+
+**UART** is 8N1, LSB first. `UART_TX` sends bytes back to back while its FIFO has data. `UART_RX` samples the middle
+of each bit and waits for the stop bit before looking for the next start bit.
+
+**SPI** is mode 0, MSB first. The controller keeps `CS_N` low for a whole frame and transfers in both directions at
+once. If the host falls behind, the controller pauses with SCK low, which SPI allows. The target needs about 8
+clock cycles between the last SCK fall of one byte and the first rise of the next; the controller leaves 10.
+
+**I2C** uses `uio[7]` for SDA (open drain; it needs a pull-up) and drives SCL push-pull on `uo[1]`. The controller
+sends START, clocks out the host's bitstream, then sends STOP. The bitstream holds each written byte followed by a
+released ACK slot, and each read byte as 8 released bits followed by the controller's ACK or NACK. Every bit is
+sampled at its SCL rise and returned through the RX FIFO, so the host gets the target's ACKs and any read data.
+If the host can't keep up with a transaction longer than the TX FIFO, SCL is held low (or high, at an RX FIFO
+stall) until it catches up. Repeated START isn't supported; use STOP and a new START.
+
+The I2C target only receives. It ACKs every byte, including any address, and doesn't detect STOP. Its host
+re-arms it between transactions with CTRL `0x45` (reset and run).
+
 ## How to test
 
-The design is checked in simulation with cocotb. `test/test_spi.py` and `test/test_gl.py` only use the top-level
-pins, so they also run against the gate-level netlist. The other tests look at internal signals, and a Python
-reference model (`test/pio_model.py`) is checked against the RTL with random programs.
+The design is checked in simulation with cocotb and with formal proofs:
 
 ```sh
 cd test
-make
+make             # instruction set, SPI host interface, reference-model scoreboard
+make protocols   # the six protocol programs: against software peers, and chip to chip
+make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
+../formal/run_formal.sh
 ```
+
+- `test/pio_model.py` is a Python reference model of the state machine. It is checked against the RTL every
+  cycle with random programs.
+- `test/test_protocols.py` loads each program over SPI. It runs the program against software models of the far
+  end, which check the bit timing, and against a second copy of the chip.
+- `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run
+  against the gate-level netlist.
+
+Before tapeout the design can also run on a DE1-SoC FPGA, with an ESP32 as the host. See
+[`fpga/de1soc/README.md`](../fpga/de1soc/README.md).
 
 On hardware:
 
@@ -89,9 +172,10 @@ On hardware:
 3. Watch `uo_out`, or feed data with WRITE_TX and read results with READ_RX. `TX_FULL`, `RX_NOT_EMPTY` and
    `RUNNING` on `uio[6:4]` report the status without an SPI transaction.
 
-In the UART demo, `ui[3]` is the RX line and `uo[4]` is the TX line.
+See [Protocol programs](#protocol-programs) for which pins each program uses.
 
 ## External hardware
 
-An SPI host, such as the RP2040 on the Tiny Tapeout demo board or any microcontroller connected to the `uio` Pmod
-header.
+- An SPI host, such as the RP2040 on the Tiny Tapeout demo board or any microcontroller connected to the `uio`
+  Pmod header. [`host/esp32/pio_host.py`](../host/esp32/pio_host.py) is a MicroPython driver for it.
+- For I2C, a pull-up (for example 4.7 kΩ) on `uio[7]` (SDA).

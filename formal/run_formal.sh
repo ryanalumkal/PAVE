@@ -23,6 +23,7 @@ for p in $props; do
   yosys -q -l "$log" -p "
     read_verilog -formal -DFORMAL -I $here $src
     prep -top tt_um_ryanalumkal
+    flatten
     async2sync
     memory_map
     opt_clean

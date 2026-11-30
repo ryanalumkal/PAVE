@@ -3,8 +3,9 @@
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge
 
+from pio_model import ds
 from spi_host import spi_idle, spi_read_rx, spi_write_imem, spi_write_tx
 
 
@@ -60,6 +61,7 @@ WAIT_GPIO = 0b00
 
 # uio is the SPI host interface: miso, tx_full, rx_not_empty, running are outputs
 UIO_OE_HOST = 0b0111_0100
+UIO_OD = 1 << 7  # uio[7]: open-drain state machine pin 0
 
 IMEM_DEPTH = 16
 
@@ -265,13 +267,14 @@ async def test_set_x_y(dut):
 
 @cocotb.test()
 async def test_set_pindirs(dut):
-    """SET PINDIRS writes pins_oe; the uio host pin directions are unaffected."""
+    """SET PINDIRS writes pins_oe; PINDIRS[0] with pin 0 low pulls uio[7] low."""
     await start_clock(dut)
     await load_program(dut, [encode_set(DEST_PINDIRS, 0x1F), halt(1)])
     await ClockCycles(dut.clk, 1)
 
     assert sm(dut).pins_oe.value == 0x1F
-    assert dut.uio_oe.value == UIO_OE_HOST
+    assert dut.uio_oe.value == UIO_OE_HOST | UIO_OD
+    assert int(dut.uio_out.value) & UIO_OD == 0
 
 
 # ---------------------------------------------------------------------------
@@ -761,7 +764,7 @@ async def test_out_pindirs(dut):
     await run_with_osr(dut, 0xA5, [encode_out(DEST_PINDIRS, 8), halt(2)])
 
     assert sm(dut).pins_oe.value == 0xA5
-    assert dut.uio_oe.value == UIO_OE_HOST
+    assert dut.uio_oe.value == UIO_OE_HOST | UIO_OD
 
 
 @cocotb.test()
@@ -1148,3 +1151,161 @@ async def test_push_pull_roundtrip(dut):
     assert sm(dut).pc.value == 4
     assert int(sm(dut).rx_rdata.value) == 0xC3
     assert await spi_read_rx(dut, 1) == [0xC3]
+
+
+# ---------------------------------------------------------------------------
+# Open-drain pin 0 on uio[7]
+# ---------------------------------------------------------------------------
+
+
+@cocotb.test()
+async def test_open_drain_pin_drives_and_releases(dut):
+    """With PINDIRS[0] set, pin 0 = 0 pulls uio[7] low and pin 0 = 1 releases it."""
+    await start_clock(dut)
+    await load_program(
+        dut,
+        [
+            encode_set(DEST_PINS, 0x01),      # pin 0 high first, so enabling doesn't glitch low
+            encode_set(DEST_PINDIRS, 0x01),
+            encode_wait(1, index=7),          # park until the test lets it go
+            encode_set(DEST_PINS, 0x00),
+            halt(4),
+        ],
+    )
+    dut.ui_in.value = 0
+    await ClockCycles(dut.clk, 3)
+    assert sm(dut).pins_oe.value == 0x01
+    assert dut.uio_oe.value == UIO_OE_HOST, "released: uio[7] must not drive"
+
+    dut.ui_in.value = 0x80
+    await ClockCycles(dut.clk, 3)
+    assert dut.uio_oe.value == UIO_OE_HOST | UIO_OD, "pin 0 low: uio[7] must drive"
+    assert int(dut.uio_out.value) & UIO_OD == 0, "uio[7] only ever drives 0"
+    assert int(dut.uo_out.value) & 1 == 0, "uo_out[0] still mirrors pin 0"
+
+
+@cocotb.test()
+async def test_open_drain_pin_reads_line(dut):
+    """With PINDIRS[0] set, WAIT/IN/MOV read pin 0 from uio[7] instead of ui_in[0]."""
+    await start_clock(dut)
+    await load_program(
+        dut,
+        [
+            encode_set(DEST_PINS, 0x01),
+            encode_set(DEST_PINDIRS, 0x01),
+            encode_wait(1, index=0),          # wait for the uio[7] line to go high
+            encode_in(SRC_PINS, 1),
+            encode_mov(MOV_DEST_X, SRC_PINS),
+            halt(5),
+        ],
+    )
+    dut.ui_in.value = 0x01          # ui_in[0] high must be ignored
+    spi_idle(dut)                   # uio[7] low
+    await ClockCycles(dut.clk, 6)
+    assert sm(dut).pc.value == 2, "WAIT must look at uio[7], not ui_in[0]"
+
+    dut.ui_in.value = 0xF0
+    dut.uio_in.value = int(dut.uio_in.value) | UIO_OD
+    await ClockCycles(dut.clk, 4)
+    assert sm(dut).pc.value == 5
+    assert sm(dut).isr.value == 0x01
+    assert sm(dut).x.value == 0xF1
+
+
+@cocotb.test()
+async def test_pin0_reads_ui_in_without_pindirs(dut):
+    """With PINDIRS[0] clear, pin 0 reads ui_in[0] and uio[7] is ignored."""
+    await start_clock(dut)
+    await load_program(dut, [encode_mov(MOV_DEST_X, SRC_PINS), halt(1)])
+    dut.ui_in.value = 0x00
+    dut.uio_in.value = int(dut.uio_in.value) | UIO_OD
+    await ClockCycles(dut.clk, 2)
+    load = sm(dut).x.value
+    assert load == 0x00
+    assert dut.uio_oe.value == UIO_OE_HOST
+
+
+# ---------------------------------------------------------------------------
+# Delay and side-set ([12] side-set enable, [11] side value for pin 1, [10:8] delay)
+# ---------------------------------------------------------------------------
+
+
+async def edges(dut, n):
+    """Let n rising edges pass, then sample half a cycle later once outputs have settled."""
+    await ClockCycles(dut.clk, n)
+    await FallingEdge(dut.clk)
+
+
+async def release_wait(dut):
+    """Raise ui_in[7] between edges so the next rising edge completes WAIT 1 GPIO 7."""
+    await FallingEdge(dut.clk)
+    dut.ui_in.value = 0x80
+
+
+@cocotb.test()
+async def test_delay_holds_next_instruction(dut):
+    """An instruction with delay d takes 1 + d cycles before the next one issues."""
+    await start_clock(dut)
+    await load_program(
+        dut,
+        [
+            encode_wait(1, index=7),
+            encode_set(DEST_PINS, 0x01, delay=ds(5)),
+            encode_set(DEST_PINS, 0x02),
+            halt(3),
+        ],
+    )
+    await release_wait(dut)
+    await edges(dut, 2)  # WAIT completes, then SET 1 issues with delay 5
+    for _ in range(6):  # the SET's own cycle plus 5 delay cycles
+        assert dut.uo_out.value == 0x01, "the next SET must wait out the 5 delay cycles"
+        assert sm(dut).pc.value == 2
+        await edges(dut, 1)
+    assert dut.uo_out.value == 0x02
+
+
+@cocotb.test()
+async def test_side_set_drives_pin1(dut):
+    """Side-set writes uo_out[1] alongside the instruction and beats its own write to pin 1."""
+    await start_clock(dut)
+    await load_program(
+        dut,
+        [
+            encode_wait(1, index=7),
+            encode_set(DEST_X, 3, delay=ds(side=1)),           # pins untouched except pin 1
+            encode_set(DEST_PINS, 0x1F, delay=ds(side=0)),     # SET writes pin 1 = 1, side-set wins
+            encode_mov(MOV_DEST_Y, SRC_X),                      # no side-set: pin 1 holds
+            halt(4),
+        ],
+    )
+    await release_wait(dut)
+    await edges(dut, 2)
+    assert dut.uo_out.value == 0x02 and sm(dut).x.value == 3
+    await edges(dut, 1)
+    assert dut.uo_out.value == 0x1D
+    await edges(dut, 1)
+    assert dut.uo_out.value == 0x1D and sm(dut).y.value == 3
+
+
+@cocotb.test()
+async def test_side_set_while_stalled_and_delay_after(dut):
+    """A stalled WAIT still side-sets; its delay only starts once it completes."""
+    await start_clock(dut)
+    await load_program(
+        dut,
+        [
+            encode_wait(1, index=7, delay=ds(3, side=1)),
+            encode_set(DEST_PINS, 0x01),
+            halt(2),
+        ],
+    )
+    await edges(dut, 4)
+    assert dut.uo_out.value == 0x02, "side-set applies while WAIT stalls"
+    assert sm(dut).delay_cnt.value == 0, "no delay while stalled"
+    await release_wait(dut)
+    await edges(dut, 1)
+    assert sm(dut).pc.value == 1 and sm(dut).delay_cnt.value == 3
+    await edges(dut, 3)
+    assert dut.uo_out.value == 0x02, "SET must not issue during the delay"
+    await edges(dut, 1)
+    assert dut.uo_out.value == 0x01

@@ -41,9 +41,28 @@ module tt_um_ryanalumkal (
 
   // IMEM write port: no reset, so a program survives rst_n.
   // Writes are allowed while running (like RP2040 PIO).
+  wire        imem_we;
+  wire  [3:0] imem_addr;
+  wire [15:0] imem_wdata;
+`ifdef FORMAL
+  // Formal: the solver may write any word to any address on any cycle. That is
+  // a superset of what the SPI host can do, so properties must hold for ANY
+  // program, including one rewritten while running.
+  (* anyseq *) reg        f_imem_we;
+  (* anyseq *) reg  [3:0] f_imem_addr;
+  (* anyseq *) reg [15:0] f_imem_wdata;
+  assign imem_we    = f_imem_we;
+  assign imem_addr  = f_imem_addr;
+  assign imem_wdata = f_imem_wdata;
+`else
+  assign imem_we    = host_imem_we;
+  assign imem_addr  = host_imem_addr;
+  assign imem_wdata = host_imem_wdata;
+`endif
+
   always @(posedge clk) begin
-    if (host_imem_we)
-      instruction_memory[host_imem_addr] <= host_imem_wdata;
+    if (imem_we)
+      instruction_memory[imem_addr] <= imem_wdata;
   end
 
   // Current instruction
@@ -51,7 +70,11 @@ module tt_um_ryanalumkal (
 
   // Common fields
   wire [2:0] opcode         = instr_reg[15:13];
-  wire [4:0] delay_side_set = instr_reg[12:8];
+  // [12:8] delay/side-set: [12] side-set enable, [11] side-set value for
+  // pin 1 (uo_out[1]), [10:8] delay cycles after the instruction completes
+  wire       side_en        = instr_reg[12];
+  wire       side_val       = instr_reg[11];
+  wire [2:0] delay          = instr_reg[10:8];
 
   // Overlapping lower-byte fields (bits 7:0)
   wire [2:0] condition = instr_reg[7:5];   // JMP
@@ -79,7 +102,16 @@ module tt_um_ryanalumkal (
   wire [7:0] in_mask  = 8'hFF >> (4'd8 - in_count);
 
   reg [7:0] pins_out;
+  // PINDIRS register. uo_out has no output enable, so bits 7:1 are internal
+  // state only. Bit 0 turns SM pin 0 into an open-drain line on uio[7]:
+  // pins_out[0] = 0 pulls it low, 1 releases it, and reads of pin 0 return
+  // the line's real level, so one pin can both transmit and receive.
   reg [7:0] pins_oe;
+
+  wire       od_en    = pins_oe[0];
+  wire       od_drive = od_en && !pins_out[0];  // uio[7] output enable (drives 0)
+  // State machine input pins (WAIT, IN PINS, MOV PINS)
+  wire [7:0] sm_in    = {ui_in[7:1], od_en ? uio_in[7] : ui_in[0]};
 
   // TX FIFO: host (SPI) writes, SM (PULL) reads into OSR
   // RX FIFO: SM (PUSH) writes from ISR, host (SPI) reads
@@ -96,10 +128,15 @@ module tt_um_ryanalumkal (
   wire       rx_empty;
   wire       rx_not_empty = !rx_empty;
 
+  // Delay counter: while nonzero the SM idles (counting down) instead of
+  // fetching. An instruction issues when the SM runs and no delay is pending.
+  reg  [2:0] delay_cnt;
+  wire       issue = sm_exec && !sm_rst && (delay_cnt == 3'd0);
+
   // SM FIFO side-effects are combinational so the FIFO updates on the same edge
-  wire pull_do = sm_exec && !sm_rst && (opcode == 3'b100) && push_pull_dir
+  wire pull_do = issue && (opcode == 3'b100) && push_pull_dir
                  && !(flag_6 && !osr_empty) && !tx_empty;
-  wire push_do = sm_exec && !sm_rst && (opcode == 3'b100) && !push_pull_dir
+  wire push_do = issue && (opcode == 3'b100) && !push_pull_dir
                  && !(flag_6 && !isr_full) && !rx_full;
 
   wire       tx_wr_en = host_tx_wr_en;
@@ -133,14 +170,15 @@ module tt_um_ryanalumkal (
     .empty   (rx_empty)
   );
 
-  // ui_in  = state machine input pins (WAIT, IN)
-  // uo_out = state machine output pins (SET, OUT); SET only reaches uo_out[4:0]
+  // ui_in  = state machine input pins (WAIT, IN, MOV)
+  // uo_out = state machine output pins (SET, OUT, MOV); SET only reaches uo_out[4:0]
   //
-  // uio = host interface, laid out as a standard SPI Pmod:
+  // uio = host interface, laid out as a standard SPI Pmod, plus one open-drain
+  // state machine pin:
   //   uio[0] in  cs_n         uio[4] out tx_full
   //   uio[1] in  mosi         uio[5] out rx_not_empty
   //   uio[2] out miso         uio[6] out running
-  //   uio[3] in  sck          uio[7] -   spare
+  //   uio[3] in  sck          uio[7] i/o SM pin 0, open drain when PINDIRS[0]=1
   wire spi_cs_n = uio_in[0];
   wire spi_mosi = uio_in[1];
   wire spi_sck  = uio_in[3];
@@ -172,15 +210,24 @@ module tt_um_ryanalumkal (
 
   assign uo_out  = pins_out;
   assign uio_out = {1'b0, running, rx_not_empty, tx_full, 1'b0, spi_miso, 2'b00};
-  assign uio_oe  = 8'b0111_0100;
+  assign uio_oe  = {od_drive, 7'b111_0100};
 
-  // WAIT GPIO: stall until ui_in[index] == polarity
-  wire wait_gpio = ui_in[index[2:0]];
+  // WAIT GPIO: stall until pin[index] == polarity
+  wire wait_gpio = sm_in[index[2:0]];
   wire wait_cond = (wait_gpio == wait_pol);
+
+  // Instructions that stall (re-execute next cycle without advancing). The
+  // delay only starts once the instruction completes; side-set applies anyway.
+  wire wait_stall = (opcode == 3'b001) && !wait_cond;
+  wire pull_stall = (opcode == 3'b100) && push_pull_dir && !(flag_6 && !osr_empty)
+                    && tx_empty && flag_5;
+  wire push_stall = (opcode == 3'b100) && !push_pull_dir && !(flag_6 && !isr_full)
+                    && rx_full && flag_5;
+  wire stall      = wait_stall || pull_stall || push_stall;
 
   //MOV INSTRUCTION
   wire [7:0] mov_src_val =
-    (mov_src == 3'b000) ? ui_in :
+    (mov_src == 3'b000) ? sm_in :
     (mov_src == 3'b001) ? x     :
     (mov_src == 3'b010) ? y     :
     (mov_src == 3'b011) ? 8'h00 :
@@ -205,8 +252,9 @@ module tt_um_ryanalumkal (
       y         <= 0;
       pins_out  <= 0;
       pins_oe   <= 0;
-      osr_count     <= 0;
+      osr_count <= 0;
       isr_count <= 0;
+      delay_cnt <= 0;
     end else if (sm_rst) begin
       // CTRL soft reset: same as rst_n for the SM, IMEM and SPI untouched
       pc        <= 0;
@@ -218,9 +266,12 @@ module tt_um_ryanalumkal (
       pins_oe   <= 0;
       osr_count <= 0;
       isr_count <= 0;
-    end else begin
+      delay_cnt <= 0;
+    end else if (sm_exec && delay_cnt != 3'd0) begin
+      // Delay cycles after the previous instruction: count down, hold state
+      delay_cnt <= delay_cnt - 3'd1;
+    end else if (issue) begin
       // EXECUTE (halted SM holds all state)
-      if (sm_exec)
       case (opcode)
         3'b000: begin  // JMP
           case (condition)
@@ -266,8 +317,8 @@ module tt_um_ryanalumkal (
 
         3'b010: begin // IN
           case(src_high) 
-            3'b000: begin //PINS(ui_in)
-              isr <= (isr << in_count) | (ui_in & in_mask);
+            3'b000: begin //PINS
+              isr <= (isr << in_count) | (sm_in & in_mask);
             end
             3'b001: begin //X
               isr <= (isr << in_count) | (x & in_mask);
@@ -384,11 +435,13 @@ module tt_um_ryanalumkal (
           if (dest != 3'b101) pc <= pc + 1;
         end
 
-        3'b110: begin //IRQ
-
+        3'b110: begin // IRQ: not implemented, executes as a no-op
+          pc <= pc + 1;
         end
 
         3'b111: begin  // SET
+          // The immediate is zero-extended: SET PINS also clears uo_out[7:5]
+          // (RP2040 would leave pins outside the SET range alone).
           case (dest)
             3'b000: pins_out <= {3'b000, set_data};
             3'b001: x        <= {3'b000, set_data};
@@ -401,13 +454,20 @@ module tt_um_ryanalumkal (
 
         default: pc <= pc + 1;
       endcase
+
+      // Side-set drives pin 1 even if the instruction stalls, and wins over
+      // the instruction's own write to that pin
+      if (side_en)
+        pins_out[1] <= side_val;
+      if (!stall)
+        delay_cnt <= delay;
     end
   end
 
   // List all unused inputs to prevent warnings
-  // delay_side_set and wait_src are reserved instruction fields (not implemented yet)
-  wire _unused = &{ena, uio_in[7:4], uio_in[2], address[4], index[4:3],
-                   delay_side_set, wait_src, 1'b0};
+  // wait_src is a reserved instruction field (WAIT always uses GPIO)
+  wire _unused = &{ena, uio_in[6:4], uio_in[2], address[4], index[4:3],
+                   wait_src, 1'b0};
 
 `ifdef FORMAL
   `include "pio_props.vh"
@@ -474,7 +534,7 @@ endmodule
 //   0x1a  WRITE_IMEM  {hi, lo} pairs, written at a, a+1, ... (wraps at 16)
 //   0x20  WRITE_TX    data bytes into TX FIFO (dropped + tx_ovf when full)
 //   0x30  READ_RX     data bytes out of RX FIFO (0x00 + rx_udf when empty)
-//   0x4b  CTRL        b[0] running <= b0, b[1] step, b[2] SM reset, b[3] FIFO flush
+//   0x4c  CTRL        c[0] running <= c[0], c[1] step, c[2] SM reset, c[3] FIFO flush
 // Status: {running, tx_full, tx_empty, rx_full, rx_empty, tx_ovf, rx_udf, 1}
 module spi_host_if (
   input  wire        clk,

@@ -28,13 +28,15 @@ jobs:
           cd test
           make clean
           make
-          # make will return success even if the test fails, so check for failure in the results.xml
-          ! grep failure results.xml
+          make protocols
+          make rig
+          # make will return success even if the test fails, so check for failure in the results files
+          ! grep failure results.xml results_pair.xml results_de1soc.xml
 
       - name: Test Summary
         uses: test-summary/action@v2.4
         with:
-          paths: "test/results.xml"
+          paths: "test/results.xml,test/results_pair.xml,test/results_de1soc.xml"
         if: always()
 
       - name: upload waveform and test results
@@ -44,5 +46,8 @@ jobs:
           name: test-results
           path: |
             test/tb.fst
+            test/tb_pair.fst
             test/results.xml
+            test/results_pair.xml
+            test/results_de1soc.xml
             test/output/*

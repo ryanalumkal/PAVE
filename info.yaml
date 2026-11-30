@@ -23,24 +23,24 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: "PIN_IN0"
-  ui[1]: "PIN_IN1"
-  ui[2]: "PIN_IN2"
-  ui[3]: "PIN_IN3 (UART RX in demo)"
-  ui[4]: "PIN_IN4"
-  ui[5]: "PIN_IN5"
-  ui[6]: "PIN_IN6"
-  ui[7]: "PIN_IN7"
+  ui[0]: "IN0: UART RX / SPI MISO (controller) / SPI MOSI (target)"
+  ui[1]: "IN1: I2C SCL (target) / SPI SCK (target)"
+  ui[2]: "IN2: SPI CS_N (target)"
+  ui[3]: "IN3"
+  ui[4]: "IN4"
+  ui[5]: "IN5"
+  ui[6]: "IN6"
+  ui[7]: "IN7"
 
   # Outputs
-  uo[0]: "PIN_OUT0"
-  uo[1]: "PIN_OUT1"
-  uo[2]: "PIN_OUT2"
-  uo[3]: "PIN_OUT3"
-  uo[4]: "PIN_OUT4 (UART TX in demo)"
-  uo[5]: "PIN_OUT5"
-  uo[6]: "PIN_OUT6"
-  uo[7]: "PIN_OUT7"
+  uo[0]: "OUT0: UART TX / SPI MOSI (controller) / SPI MISO (target)"
+  uo[1]: "OUT1, side-set: I2C SCL / SPI SCK (controller)"
+  uo[2]: "OUT2: SPI CS_N (controller)"
+  uo[3]: "OUT3"
+  uo[4]: "OUT4"
+  uo[5]: "OUT5"
+  uo[6]: "OUT6"
+  uo[7]: "OUT7"
 
   # Bidirectional pins
   uio[0]: "CS_N"
@@ -50,7 +50,7 @@ pinout:
   uio[4]: "TX_FULL"
   uio[5]: "RX_NOT_EMPTY"
   uio[6]: "RUNNING"
-  uio[7]: ""
+  uio[7]: "PIN0_OD: I2C SDA (open drain)"
 
 # Do not change!
 yaml_version: 6

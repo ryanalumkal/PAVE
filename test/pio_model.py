@@ -26,12 +26,14 @@ FIFO_DEPTH = 4
 DEVIATIONS = [
     "JMP X--/Y-- does not decrement when the register is already 0 (RP2040 wraps to all-ones)",
     "JMP PIN and JMP !OSRE fall through unconditionally",
-    "WAIT ignores the source field and always waits on ui_in[index[2:0]]",
-    "Delay/side-set field is ignored",
+    "WAIT ignores the source field and always waits on pin[index[2:0]]",
+    "Side-set is fixed at one optional pin (pin 1 = uo_out[1]); delay is 0-7 cycles",
     "ISR/OSR are 8-bit (RP2040 uses 32-bit)",
     "MOV STATUS source is hardwired to 0",
     "MOV EXEC destination is a no-op (still advances PC)",
-    "IRQ does not advance PC (the state machine hangs on it)",
+    "IRQ is a no-op that only advances PC (no IRQ flags)",
+    "SET PINS zero-extends the 5-bit immediate, so uo_out[7:5] are cleared (RP2040 leaves them alone)",
+    "PINDIRS[0] makes pin 0 open drain on uio[7]; PINDIRS[7:1] have no effect",
 ]
 
 
@@ -39,8 +41,17 @@ class ModelError(Exception):
     """The model reached a state the RTL can't represent (e.g. PC past IMEM)."""
 
 
+def ds(delay=0, side=None):
+    """Delay/side-set field [12:8]: [4] side-set enable, [3] side value, [2:0] delay."""
+    assert 0 <= delay <= 7, "delay is 0-7 cycles"
+    field = delay
+    if side is not None:
+        field |= 0x10 | ((side & 1) << 3)
+    return field
+
+
 def encode(op, sel=0, low=0, delay=0):
-    """Generic encoder: [15:13] op, [12:8] delay, [7:5] sel, [4:0] low."""
+    """Generic encoder: [15:13] op, [12:8] delay/side-set (see ds()), [7:5] sel, [4:0] low."""
     return ((op & 7) << 13) | ((delay & 0x1F) << 8) | ((sel & 7) << 5) | (low & 0x1F)
 
 
@@ -77,8 +88,12 @@ def disasm(instr):
     op = instr >> 13
     sel = (instr >> 5) & 7
     low = instr & 0x1F
-    delay = (instr >> 8) & 0x1F
-    suffix = f" [{delay}]" if delay else ""
+    field = (instr >> 8) & 0x1F
+    suffix = ""
+    if field & 0x10:
+        suffix += f" side {(field >> 3) & 1}"
+    if field & 7:
+        suffix += f" [{field & 7}]"
     if op == OP_JMP:
         cond = JMP_CONDS[sel]
         return f"JMP {cond + ', ' if cond else ''}{low}{suffix}"
@@ -112,6 +127,18 @@ def disasm(instr):
     return f"{OP_NAMES[op]} 0x{instr & 0xFF:02X}{suffix}"
 
 
+def pins_in(state, ui_in, uio7):
+    """SM input pins: pin 0 reads the uio[7] open-drain line while PINDIRS[0] is set."""
+    if state.pins_oe & 1:
+        return (ui_in & 0xFE) | (uio7 & 1)
+    return ui_in & 0xFF
+
+
+def od_drive(state):
+    """uio[7] output enable: PINDIRS[0] set and pin 0 written low."""
+    return bool(state.pins_oe & 1) and not (state.pins_out & 1)
+
+
 @dataclass
 class PioState:
     pc: int = 0
@@ -123,6 +150,7 @@ class PioState:
     pins_oe: int = 0
     isr_count: int = 0
     osr_count: int = 0
+    delay_cnt: int = 0
 
     def diff(self, other):
         return [
@@ -186,10 +214,16 @@ class PioModel:
             raise ModelError(f"PC {self.state.pc} is past the {self.imem_depth}-word IMEM")
         return self.imem[self.state.pc]
 
-    def step(self, ui_in):
-        """Execute one clock edge with `ui_in` sampled at that edge."""
+    def step(self, ui_in, uio7=0):
+        """Execute one clock edge with `ui_in` and `uio_in[7]` sampled at that edge."""
         s = self.state
+        ui_in = pins_in(s, ui_in, uio7)
         instr = self.current_instr()
+        if s.delay_cnt:
+            s.delay_cnt -= 1
+            self.coverage[("DELAY", "wait")] += 1
+            return instr
+        stalled = False
         op = instr >> 13
         sel = (instr >> 5) & 7
         low = instr & 0x1F
@@ -226,6 +260,8 @@ class PioModel:
             self.coverage[("WAIT", f"pol{pol}", "release" if done else "stall")] += 1
             if done:
                 s.pc = next_pc
+            else:
+                stalled = True
 
         elif op == OP_IN:
             src = {0: ui_in, 1: s.x, 2: s.y, 3: 0, 6: s.isr, 7: s.osr}.get(sel)
@@ -267,6 +303,7 @@ class PioModel:
                         s.pc = next_pc
                         self.coverage[("PULL", "empty_skip")] += 1
                     else:
+                        stalled = True
                         self.coverage[("PULL", "empty_stall")] += 1
                 else:
                     s.osr = self.tx_fifo.popleft()
@@ -282,6 +319,7 @@ class PioModel:
                         s.pc = next_pc
                         self.coverage[("PUSH", "full_skip")] += 1
                     else:
+                        stalled = True
                         self.coverage[("PUSH", "full_stall")] += 1
                 else:
                     self.rx_fifo.append(s.isr & 0xFF)
@@ -334,9 +372,16 @@ class PioModel:
             self.coverage[("SET", SET_DESTS[sel])] += 1
             s.pc = next_pc
 
-        else:
+        else:  # IRQ: no-op
             self.coverage[("UNIMPL", OP_NAMES[op])] += 1
+            s.pc = next_pc
 
+        field = (instr >> 8) & 0x1F
+        if field & 0x10:  # side-set pin 1, even while stalled
+            s.pins_out = (s.pins_out & ~0x02 & 0xFF) | (((field >> 3) & 1) << 1)
+            self.coverage[("SIDE", (field >> 3) & 1)] += 1
+        if not stalled:
+            s.delay_cnt = field & 7
         return instr
 
 
@@ -355,6 +400,7 @@ def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov
     goals |= {("MOV", d) for d in mov_dests}
     goals |= {("MOV_SRC", s) for s in MOV_SRCS}
     goals |= {("MOV_OP", o or "NONE") for o in MOV_OPS}
+    goals |= {("SIDE", v) for v in (0, 1)} | {("DELAY", "wait")}
     if include_unimplemented:
         goals |= {("UNIMPL", OP_NAMES[op]) for op in UNIMPLEMENTED_OPS}
     return goals

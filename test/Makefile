@@ -29,13 +29,30 @@ VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
 
 endif
 
+# Shared host library (host/pioemu.py), also used by the ESP32 scripts
+export PYTHONPATH := $(PWD)/../host:$(PYTHONPATH)
+
 # Allow sharing configuration between design and testbench via `include`:
 COMPILE_ARGS 		+= -I$(SRC_DIR)
 
-# Include the testbench sources:
-VERILOG_SOURCES += $(PWD)/tb.v
-TOPLEVEL = tb
+# Testbench: tb (one chip, default), tb_pair (two chips, protocol tests) or
+# tb_de1soc (the DE1-SoC rig top level). `make` runs tb; `make protocols` runs
+# tb_pair and `make rig` runs tb_de1soc.
+TB ?= tb
+VERILOG_SOURCES += $(PWD)/$(TB).v
+TOPLEVEL = $(TB)
 
+ifeq ($(TB),tb_pair)
+SIM_BUILD := $(SIM_BUILD)_pair
+VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v
+COCOTB_RESULTS_FILE = results_pair.xml
+COCOTB_TEST_MODULES = test_protocols
+else ifeq ($(TB),tb_de1soc)
+SIM_BUILD := $(SIM_BUILD)_de1soc
+VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v $(PWD)/../fpga/de1soc/de1soc_top.v
+COCOTB_RESULTS_FILE = results_de1soc.xml
+COCOTB_TEST_MODULES = test_de1soc
+else
 # List test modules to run, separated by commas and without the .py suffix.
 # test and test_scoreboard poke internal signals, so gate level runs only the
 # port-level tests in test_gl and test_spi.
@@ -44,6 +61,17 @@ COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi
 else
 COCOTB_TEST_MODULES = test_gl,test_spi
 endif
+endif
 
 # include cocotb's make rules to take care of the simulator setup
 include $(shell cocotb-config --makefiles)/Makefile.sim
+
+# Protocol tests (UART / SPI / I2C programs) on the two-chip testbench
+.PHONY: protocols
+protocols:
+	$(MAKE) TB=tb_pair
+
+# DE1-SoC rig top level (fpga/de1soc) with the testbench playing the ESP32
+.PHONY: rig
+rig:
+	$(MAKE) TB=tb_de1soc

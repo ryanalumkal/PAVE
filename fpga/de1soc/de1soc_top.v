@@ -29,9 +29,9 @@
    KEY[0]   reset (both chips; also reset at power-up and on a clock change)
    LEDR[7:0] chip A uo_out, LEDR[8] chip A running, LEDR[9] chip B running
 
-   Header inputs into the chips (A_UI*, SDA) pass through 2-flop synchronizers
-   on the state machine clock, so they arrive 2 cycles late. The on-chip links
-   between A and B are direct, like two chips wired together.
+   Header inputs (A_UI*, SDA) go straight to the chips: each chip has its own
+   2-flop synchronizers on ui_in and uio_in[7], as on the ASIC. The on-chip
+   links between A and B are direct, like two chips wired together.
 */
 module de1soc_top (
     input  wire        CLOCK_50,
@@ -84,12 +84,6 @@ module de1soc_top (
   wire host_cs_b  = GPIO_0[4];
   wire [1:0] link = GPIO_0[6:5];
 
-  reg [3:0] ui_sync1, ui_sync2;  // {SDA, A_UI2, A_UI1, A_UI0}
-  always @(posedge sm_clk) begin
-    ui_sync1 <= {GPIO_0[13], GPIO_0[9:7]};
-    ui_sync2 <= ui_sync1;
-  end
-
   wire [7:0] a_uo_out, a_uio_out, a_uio_oe;
   wire [7:0] b_uo_out, b_uio_out, b_uio_oe;
   wire       a_sda_low, b_sda_low;
@@ -100,11 +94,11 @@ module de1soc_top (
       .clk      (sm_clk),
       .rst_n    (rst_n),
       .link     (link),
-      .a_ui_ext ({5'b00000, ui_sync2[2:0]}),
+      .a_ui_ext ({5'b00000, GPIO_0[9:7]}),
       .b_ui_ext (8'h00),
       .a_spi    ({host_sck, 1'b0, host_mosi, host_cs_a}),
       .b_spi    ({host_sck, 1'b0, host_mosi, host_cs_b}),
-      .sda_in   (!sda_low && ui_sync2[3]),  // our own drive is seen at once
+      .sda_in   (!sda_low && GPIO_0[13]),  // the pad, or our own drive at once
       .a_uo_out (a_uo_out),
       .a_uio_out(a_uio_out),
       .a_uio_oe (a_uio_oe),

@@ -12,7 +12,11 @@ Contents:
   - Framing: spi_frame(), i2c_frame(), i2c_decode()
 
 Every program runs at a bit rate of clk/10 (one SCL / SCK / UART bit = 10 clock
-cycles) and fits the 16-word instruction memory.
+cycles) and fits the 32-word instruction memory.
+
+Output pins reset high (0xFF), the idle level of every line here except SPI SCK.
+Inputs pass through a 2-flop synchronizer, so a program sees them 2 cycles late;
+the timing below allows for that, including chip-to-chip round trips.
 
 Pin numbers in the programs are state machine pins. Pin 0 can be an open-drain
 line on uio[7] (PINDIRS[0] = 1); pin 1 is the side-set pin (uo_out[1]).
@@ -36,6 +40,7 @@ CMD_WRITE_IMEM = 0x10
 CMD_WRITE_TX = 0x20
 CMD_READ_RX = 0x30
 CMD_CTRL = 0x40
+CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
 
 CTRL_RUN = 1 << 0
 CTRL_STEP = 1 << 1
@@ -65,7 +70,9 @@ def cmd_ctrl(bits):
 
 
 def cmd_write_imem(addr, words):
-    payload = [CMD_WRITE_IMEM | (addr & 0xF)]
+    """WRITE_IMEM from addr (0-31); the address wraps at 32."""
+    addr &= IMEM_DEPTH - 1
+    payload = [(CMD_WRITE_IMEM_HI if addr >= 16 else CMD_WRITE_IMEM) | (addr & 0xF)]
     for word in words:
         payload += [(word >> 8) & 0xFF, word & 0xFF]
     return payload
@@ -101,12 +108,13 @@ def encode(op, sel=0, low=0, field=0):
     return ((op & 7) << 13) | ((field & 0x1F) << 8) | ((sel & 7) << 5) | (low & 0x1F)
 
 
-IMEM_DEPTH = 16
+IMEM_DEPTH = 32
 BIT_CYCLES = 10  # clk cycles per protocol bit
 
 # Field values
 PINS, X, Y, NULL, PINDIRS, PC, ISR, OSR = 0, 1, 2, 3, 4, 5, 6, 7  # SET/OUT/IN/MOV operands
-ALWAYS, NOT_X, X_DEC, NOT_Y, Y_DEC, X_NE_Y = 0, 1, 2, 3, 4, 5      # JMP conditions
+ALWAYS, NOT_X, X_DEC, NOT_Y, Y_DEC, X_NE_Y, PIN0, PIN1 = range(8)  # JMP conditions
+# PIN0 / PIN1: jump if state machine pin 0 / pin 1 is high
 MOV_NONE, MOV_INVERT, MOV_BITREV = 0, 1, 2
 
 
@@ -174,10 +182,11 @@ UART_TX = [
 # Host: read received bytes from the RX FIFO (dropped if it is full).
 # Samples each bit in its middle: 15 cycles after the start bit's falling edge,
 # then every 10 cycles. Waits for the stop bit (line high) before re-arming.
+# WAIT sees the edge 3 cycles after it happens (2-flop synchronizer + 1).
 UART_RX = [
     wait(0, 0),                 # 0: start bit
     set_(X, 7, delay=7),        # 1
-    mov(ISR, NULL, delay=4),    # 2: middle of data bit 0 is 14 cycles after WAIT completes
+    mov(ISR, NULL, delay=2),    # 2: middle of data bit 0 is 12 cycles after WAIT completes
     in_(PINS, 1, delay=7),      # 3: sample (IN shifts left, so the byte arrives reversed)
     jmp(3, X_DEC, delay=1),     # 4: 10 cycles per bit
     mov(ISR, ISR, MOV_BITREV),  # 5: LSB first -> normal bit order
@@ -198,7 +207,7 @@ SPI_CONTROLLER = [
     set_(PINS, 0b100),          # 0: CS_N high, SCK low, MOSI low
     pull(),                     # 1: byte count - 1
     out(Y, 8),                  # 2
-    set_(PINS, 0b000),          # 3: CS_N low
+    set_(PINS, 0b000, delay=5),  # 3: CS_N low; first SCK rise 14 cycles later
     pull(),                     # 4: next byte
     mov(OSR, OSR, MOV_BITREV),  # 5: OUT shifts LSB first, so reverse for MSB first
     set_(X, 7),                 # 6
@@ -213,20 +222,25 @@ SPI_CONTROLLER = [
 
 # Host: preload the TX FIFO with the bytes to answer with (0x00 once it runs
 # dry); bytes received on MOSI go to the RX FIFO. A frame must be whole bytes.
-# Needs ~8 clk after the last SCK fall of a byte before the next byte's first
-# rise (SPI_CONTROLLER leaves 10).
+# MISO moves to the next bit right after MOSI is sampled, 6 cycles after the
+# SCK rise (1 cycle after the fall at clk/10). Between bytes it needs the next
+# byte's first rise at least 13 cycles after the last one, ~8 clk after the
+# last fall (SPI_CONTROLLER leaves 10), and the first rise of a frame at least
+# 10 cycles after CS_N falls (SPI_CONTROLLER leaves 14).
 SPI_TARGET = [
     wait(0, 2),                 # 0: first CS_N fall
     pull(blk=0),                # 1: next reply byte (OSR stays 0 if the FIFO is empty)
     mov(OSR, OSR, MOV_BITREV),  # 2: MSB first
     set_(X, 7),                 # 3
-    out(PINS, 1),               # 4: MISO = bit (before the rising edge)
-    wait(1, 1),                 # 5: SCK high
-    in_(PINS, 1),               # 6: sample MOSI
-    wait(0, 1),                 # 7: SCK low
-    jmp(4, X_DEC),              # 8
-    push(blk=0),                # 9
+    out(PINS, 1),               # 4: MISO = first bit, before its rising edge
+    wait(0, 1),                 # 5: SCK low
+    wait(1, 1),                 # 6: SCK high
+    in_(PINS, 1),               # 7: sample MOSI
+    jmp(11, X_DEC),             # 8: more bits in this byte
+    push(blk=0),                # 9: byte done
     jmp(1),                     # 10
+    out(PINS, 1),               # 11: MISO = next bit
+    jmp(5),                     # 12
 ]
 
 
@@ -236,48 +250,72 @@ SPI_TARGET = [
 
 # Host: write i2c_frame(...) to the TX FIFO. The program sends START, clocks out
 # the packed bitstream (data bits and the ACK slots), then sends STOP. Every
-# bit it samples on SDA (at each SCL rise) goes to the RX FIFO, so the host gets
-# the target's ACKs and any read data back; decode with i2c_decode().
+# bit it samples on SDA goes to the RX FIFO, so the host gets the target's ACKs
+# and any read data back; decode with i2c_decode().
+#
+# SDA is sampled 4 cycles after the SCL rise, at the end of SCL high, so a
+# target that drives its ACK a few cycles after SCL falls (another chip, seen
+# through both synchronizers) is still read correctly. Pins reset high, so the
+# bus starts idle: SCL high, SDA released.
 I2C_CONTROLLER = [
-    set_(PINS, 1, side=1),          # 0: SDA released, SCL high (idle)
-    set_(PINDIRS, 1),               # 1: SDA is open drain on uio[7]
-    pull(),                         # 2: bit count - 1
-    out(Y, 8),                      # 3
-    set_(PINS, 0, delay=3, side=1),  # 4: START: SDA falls while SCL is high
-    pull(ife=1, side=0),            # 5: SCL low; refill OSR every 8 bits
-    out(PINS, 1, delay=3),          # 6: SDA = bit while SCL is low
-    in_(PINS, 1, delay=2, side=1),  # 7: SCL rises, sample SDA
-    push(iff=1),                    # 8: every 8 sampled bits -> RX FIFO
-    jmp(5, Y_DEC),                  # 9: 10 cycles per bit
-    set_(PINS, 0, delay=3, side=0),  # 10: STOP: SCL low, SDA low,
+    set_(PINDIRS, 1),               # 0: SDA is open drain on uio[7]
+    pull(),                         # 1: bit count - 1
+    out(Y, 8),                      # 2
+    set_(PINS, 0, delay=3, side=1),  # 3: START: SDA falls while SCL is high
+    jmp(5, side=0),                 # 4: SCL falls
+    pull(ife=1),                    # 5: refill OSR every 8 bits (SCL low)
+    out(PINS, 1, delay=2),          # 6: SDA = bit while SCL is low
+    push(iff=1, delay=3, side=1),   # 7: SCL rises; every 8 sampled bits -> RX FIFO
+    in_(PINS, 1),                   # 8: sample SDA at the end of SCL high
+    jmp(5, Y_DEC, side=0),          # 9: SCL falls; 10 cycles per bit
+    set_(PINS, 0, delay=3),         # 10: STOP: SDA low while SCL is low,
     set_(PINS, 0, delay=3, side=1),  # 11:   SCL high,
     set_(PINS, 1, delay=3, side=1),  # 12:   SDA rises while SCL is high
-    push(),                         # 13: flush the leftover sampled bits (bus is idle)
-    jmp(2),                         # 14
+    push(),                         # 13: flush the last sampled bits (bus is idle)
+    jmp(1),                         # 14
 ]
 
 # Receive-only target that ACKs every byte (including the address) and pushes
-# each received byte, address first, into the RX FIFO. It does not detect STOP,
-# so its host re-arms it between transactions with CTRL_REARM.
+# each received byte, address first, into the RX FIFO. While SCL is high on
+# bits 1-7 of a byte it watches SDA, so it follows the bus on its own:
+#   - STOP (SDA rises while SCL is high): back to idle, waiting for a START
+#   - repeated START (SDA falls while SCL is high): starts a new address byte
+# STOP and START are normally sent after an ACK, i.e. during bit 1 of the next
+# byte, which is watched. Bit 8 isn't watched: the ACK has to be on SDA before
+# the next SCL rise, which leaves no time for polling (a controller that aborts
+# a byte with a STOP on its 8th bit confuses the target until the next START).
+# Started mid-transaction, it waits for the next START. SDA must change at
+# least 1 clk after SCL falls (I2C_CONTROLLER waits 2).
 I2C_TARGET = [
-    set_(PINS, 1),              # 0: SDA released
-    set_(PINDIRS, 1),           # 1: SDA open drain on uio[7]; reads see the line
-    wait(0, 0),                 # 2: START: SDA falls (SCL is high)
-    wait(0, 1),                 # 3: SCL low
-    set_(Y, 7),                 # 4
-    wait(1, 1),                 # 5: SCL high
-    in_(PINS, 1),               # 6: sample SDA
-    wait(0, 1),                 # 7: SCL low
-    jmp(5, Y_DEC),              # 8
-    set_(PINS, 0),              # 9: ACK: pull SDA low
-    wait(1, 1),                 # 10
-    wait(0, 1),                 # 11
-    set_(PINS, 1),              # 12: release SDA
-    push(blk=0),                # 13
-    jmp(4),                     # 14
+    set_(PINDIRS, 1),           # 0: SDA open drain on uio[7] (pins reset high: released)
+    wait(1, 0),                 # 1: IDLE: SDA high,
+    wait(0, 0),                 # 2:   then falls
+    jmp(5, PIN1),               # 3:   while SCL is high: START
+    jmp(1),                     # 4
+    wait(0, 1),                 # 5: START: SCL low
+    set_(Y, 7),                 # 6: next byte: 8 bits
+    wait(1, 1),                 # 7: bit: SCL high
+    jmp(20, NOT_Y),             # 8: 8th bit?
+    jmp(15, PIN0),              # 9: SDA high?
+    in_(NULL, 1),               # 10: received 0
+    jmp(13, PIN1),              # 11: SCL still high: watch SDA
+    jmp(7, Y_DEC),              # 12: SCL low: next bit
+    jmp(1, PIN0),               # 13: SDA rose while SCL high: STOP
+    jmp(11),                    # 14
+    in_(PINS, 1),               # 15: received 1
+    jmp(18, PIN1),              # 16: SCL still high: watch SDA
+    jmp(7, Y_DEC),              # 17: SCL low: next bit
+    jmp(16, PIN0),              # 18: SDA still high: keep watching
+    jmp(5),                     # 19: SDA fell while SCL high: repeated START
+    in_(PINS, 1),               # 20: 8th bit
+    wait(0, 1),                 # 21: SCL low
+    set_(PINS, 0),              # 22: ACK (pull SDA low)
+    wait(1, 1),                 # 23: ACK clock high
+    wait(0, 1),                 # 24:   and low
+    set_(PINS, 1),              # 25: release SDA
+    push(blk=0),                # 26: byte -> RX FIFO
+    jmp(6),                     # 27
 ]
-
-CTRL_REARM = 0b0101  # CTRL arg: reset the state machine and run
 
 
 # ---------------------------------------------------------------------------
@@ -305,14 +343,15 @@ def i2c_bits(writes=(), reads=0):
 
 def i2c_frame(writes=(), reads=0):
     """TX FIFO bytes for one I2C_CONTROLLER transaction, and how many RX FIFO
-    bytes it returns. The bitstream is packed LSB first (OUT shifts right)."""
+    bytes it returns (one per 8 sampled bits, rounded up). The bitstream is
+    packed LSB first (OUT shifts right)."""
     bits = i2c_bits(writes, reads)
     assert 1 <= len(bits) <= 256, "a transaction is at most 28 bytes"
     packed = []
     for i in range(0, len(bits), 8):
         chunk = bits[i : i + 8]
         packed.append(sum(b << n for n, b in enumerate(chunk)))
-    return [len(bits) - 1] + packed, len(bits) // 8 + 1
+    return [len(bits) - 1] + packed, (len(bits) + 7) // 8
 
 
 def i2c_decode(rx_bytes, n_writes, n_reads=0):
@@ -322,12 +361,14 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
     ACKed written byte i; read_bytes are the bytes read from the target.
     """
     nbits = 9 * (n_writes + n_reads)
-    full, rest = divmod(nbits, 8)
-    assert len(rx_bytes) == full + 1, f"expected {full + 1} RX bytes, got {len(rx_bytes)}"
+    n_bytes = (nbits + 7) // 8
+    assert len(rx_bytes) == n_bytes, f"expected {n_bytes} RX bytes, got {len(rx_bytes)}"
+    full = n_bytes - 1
+    rest = nbits - 8 * full  # 1-8 bits in the last byte
     bits = []
     for byte in rx_bytes[:full]:  # IN shifts left: first sampled bit is bit 7
         bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
-    last = rx_bytes[full]  # partial: `rest` bits in the low bits
+    last = rx_bytes[full]  # `rest` bits in the low bits
     bits += [(last >> i) & 1 for i in range(rest - 1, -1, -1)]
 
     frames = [bits[9 * i : 9 * i + 9] for i in range(n_writes + n_reads)]

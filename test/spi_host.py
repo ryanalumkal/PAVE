@@ -16,6 +16,7 @@ PIN_MISO = 2
 PIN_SCK = 3
 
 # Command, CTRL and status constants are shared with the ESP32 host (host/pioemu.py)
+import pioemu as P
 from pioemu import (  # noqa: F401  (re-exported for the tests)
     CMD_CTRL,
     CMD_READ_RX,
@@ -100,11 +101,8 @@ async def spi_ctrl(dut, bits):
 
 
 async def spi_write_imem(dut, addr, words):
-    """Burst-write 16-bit words starting at addr (address wraps at 16)."""
-    payload = [CMD_WRITE_IMEM | (addr & 0xF)]
-    for word in words:
-        payload += [(word >> 8) & 0xFF, word & 0xFF]
-    return (await spi_transfer(dut, payload))[0]
+    """Burst-write 16-bit words starting at addr (address wraps at 32)."""
+    return (await spi_transfer(dut, P.cmd_write_imem(addr, words)))[0]
 
 
 async def spi_write_tx(dut, data):

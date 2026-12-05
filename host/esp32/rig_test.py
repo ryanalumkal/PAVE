@@ -146,11 +146,13 @@ def test_i2c_target_from_esp32():
     fresh(LINK_NONE)
     chip_a.load(P.I2C_TARGET)
     i2c = I2C(0, scl=Pin(PIN_A_UI1), sda=Pin(PIN_SDA), freq=BIT_HZ // 2)
-    # writeto() returns how many data bytes were ACKed (a NACKed address raises OSError)
-    acks = i2c.writeto(ADDR, bytes([0x10, 0x9C]))
-    check(acks == 2, "writeto returned %d ACKs, expected 2" % acks)
-    got = chip_a.stream(n_rx=3)
-    check(got == [ADDR << 1, 0x10, 0x9C], "chip A received %r" % got)
+    # writeto() returns how many data bytes were ACKed (a NACKed address raises OSError).
+    # Two transactions back to back: the target finds the STOP itself, no re-arming.
+    for data in (bytes([0x10, 0x9C]), bytes([0x42])):
+        acks = i2c.writeto(ADDR, data)
+        check(acks == len(data), "writeto returned %d ACKs, expected %d" % (acks, len(data)))
+        got = chip_a.stream(n_rx=1 + len(data))
+        check(got == [ADDR << 1] + list(data), "chip A received %r" % got)
 
 
 def test_i2c_controller_to_esp32():

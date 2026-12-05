@@ -16,7 +16,7 @@ module tt_um_ryanalumkal (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  reg [3:0] pc;  // 16-word IMEM: jump targets use the low 4 address bits
+  reg [4:0] pc;  // 32-word IMEM: jump targets use all 5 address bits
   reg [7:0] osr;
   reg [7:0] isr;
   reg [7:0] x;
@@ -26,7 +26,7 @@ module tt_um_ryanalumkal (
   reg [3:0] isr_count;
   wire      isr_full  = (isr_count == 4'd8);
 
-  reg [15:0] instruction_memory [0:15];  // 16-bit, 16-word instruction memory
+  reg [15:0] instruction_memory [0:31];  // 16-bit, 32-word instruction memory
 
   // Host control, all driven by spi_host_if. running is a level set by CTRL;
   // the SM executes while it is high, or for one cycle on a step pulse.
@@ -36,20 +36,20 @@ module tt_um_ryanalumkal (
   wire        fifo_clr;
   wire        sm_exec = running || sm_step;
   wire        host_imem_we;
-  wire  [3:0] host_imem_addr;
+  wire  [4:0] host_imem_addr;
   wire [15:0] host_imem_wdata;
 
   // IMEM write port: no reset, so a program survives rst_n.
   // Writes are allowed while running (like RP2040 PIO).
   wire        imem_we;
-  wire  [3:0] imem_addr;
+  wire  [4:0] imem_addr;
   wire [15:0] imem_wdata;
 `ifdef FORMAL
   // Formal: the solver may write any word to any address on any cycle. That is
   // a superset of what the SPI host can do, so properties must hold for ANY
   // program, including one rewritten while running.
   (* anyseq *) reg        f_imem_we;
-  (* anyseq *) reg  [3:0] f_imem_addr;
+  (* anyseq *) reg  [4:0] f_imem_addr;
   (* anyseq *) reg [15:0] f_imem_wdata;
   assign imem_we    = f_imem_we;
   assign imem_addr  = f_imem_addr;
@@ -108,10 +108,33 @@ module tt_um_ryanalumkal (
   // the line's real level, so one pin can both transmit and receive.
   reg [7:0] pins_oe;
 
+  // Pins reset high: the idle level of UART TX, SPI CS_N, I2C SCL and a
+  // released open-drain SDA. Applied on rst_n and on a CTRL soft reset.
+  localparam [7:0] PINS_RESET = 8'hFF;
+
   wire       od_en    = pins_oe[0];
   wire       od_drive = od_en && !pins_out[0];  // uio[7] output enable (drives 0)
+
+  // 2-flop synchronizers on the state machine inputs, which usually come from
+  // another clock domain. Inputs reach the state machine 2 cycles late.
+  reg  [7:0] ui_meta, ui_sync;
+  reg        sda_meta, sda_sync;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ui_meta  <= 8'h00;
+      ui_sync  <= 8'h00;
+      sda_meta <= 1'b1;
+      sda_sync <= 1'b1;
+    end else begin
+      ui_meta  <= ui_in;
+      ui_sync  <= ui_meta;
+      sda_meta <= uio_in[7];
+      sda_sync <= sda_meta;
+    end
+  end
+
   // State machine input pins (WAIT, IN PINS, MOV PINS)
-  wire [7:0] sm_in    = {ui_in[7:1], od_en ? uio_in[7] : ui_in[0]};
+  wire [7:0] sm_in    = {ui_sync[7:1], od_en ? sda_sync : ui_sync[0]};
 
   // TX FIFO: host (SPI) writes, SM (PULL) reads into OSR
   // RX FIFO: SM (PUSH) writes from ISR, host (SPI) reads
@@ -250,7 +273,7 @@ module tt_um_ryanalumkal (
       isr       <= 0;
       x         <= 0;
       y         <= 0;
-      pins_out  <= 0;
+      pins_out  <= PINS_RESET;
       pins_oe   <= 0;
       osr_count <= 0;
       isr_count <= 0;
@@ -262,7 +285,7 @@ module tt_um_ryanalumkal (
       isr       <= 0;
       x         <= 0;
       y         <= 0;
-      pins_out  <= 0;
+      pins_out  <= PINS_RESET;
       pins_oe   <= 0;
       osr_count <= 0;
       isr_count <= 0;
@@ -276,37 +299,44 @@ module tt_um_ryanalumkal (
         3'b000: begin  // JMP
           case (condition)
             3'b000: begin
-              pc <= address[3:0];
+              pc <= address;
             end
             3'b001: begin
-              if (x == 0) pc <= address[3:0];
+              if (x == 0) pc <= address;
               else    pc <= pc + 1;
             end
             3'b010: begin
               if (x != 0) begin
-                pc <= address[3:0];
+                pc <= address;
                 x  <= x - 1;
               end else begin
                 pc <= pc + 1;
               end
             end
             3'b011: begin
-              if (y == 0) pc <= address[3:0];
+              if (y == 0) pc <= address;
               else    pc <= pc + 1;
             end
             3'b100: begin
               if (y != 0) begin
-                pc <= address[3:0];
+                pc <= address;
                 y  <= y - 1;
               end else begin
                 pc <= pc + 1;
               end
             end
             3'b101: begin
-              if (x != y) pc <= address[3:0];
+              if (x != y) pc <= address;
               else        pc <= pc + 1;
             end
-            default: pc <= pc + 1;
+            3'b110: begin  // PIN0: jump if pin 0 is high
+              if (sm_in[0]) pc <= address;
+              else          pc <= pc + 1;
+            end
+            3'b111: begin  // PIN1: jump if pin 1 is high
+              if (sm_in[1]) pc <= address;
+              else          pc <= pc + 1;
+            end
           endcase
         end
 
@@ -368,7 +398,7 @@ module tt_um_ryanalumkal (
                 pins_oe  <= (pins_oe & ~in_mask) | (osr & in_mask);
               end
               3'b101: begin //PC (computed jump)
-                pc       <= osr[3:0] & in_mask[3:0];
+                pc       <= osr[4:0] & in_mask[4:0];
               end
               3'b110: begin //ISR
                 isr      <= osr & in_mask; 
@@ -422,7 +452,7 @@ module tt_um_ryanalumkal (
             3'b100: begin //exec
             end
             3'b101: begin //PC (computed jump)
-              pc <= mov_result[3:0];
+              pc <= mov_result[4:0];
             end
             3'b110: begin //ISR
               isr <= mov_result;
@@ -466,7 +496,7 @@ module tt_um_ryanalumkal (
 
   // List all unused inputs to prevent warnings
   // wait_src is a reserved instruction field (WAIT always uses GPIO)
-  wire _unused = &{ena, uio_in[6:4], uio_in[2], address[4], index[4:3],
+  wire _unused = &{ena, uio_in[6:4], uio_in[2], index[4:3],
                    wait_src, 1'b0};
 
 `ifdef FORMAL
@@ -531,7 +561,8 @@ endmodule
 // Each cs_n-low transaction starts with a command byte {op[3:0], arg[3:0]};
 // MISO returns the status byte while the command shifts in.
 //   0x00  STATUS      clear sticky tx_ovf / rx_udf (after reporting them)
-//   0x1a  WRITE_IMEM  {hi, lo} pairs, written at a, a+1, ... (wraps at 16)
+//   0x1a  WRITE_IMEM  {hi, lo} pairs, written at a, a+1, ... (wraps at 32)
+//   0x5a  WRITE_IMEM  same, starting at 16 + a
 //   0x20  WRITE_TX    data bytes into TX FIFO (dropped + tx_ovf when full)
 //   0x30  READ_RX     data bytes out of RX FIFO (0x00 + rx_udf when empty)
 //   0x4c  CTRL        c[0] running <= c[0], c[1] step, c[2] SM reset, c[3] FIFO flush
@@ -549,7 +580,7 @@ module spi_host_if (
   input  wire        rx_empty,
   input  wire  [7:0] rx_rdata,
   output reg         imem_we,
-  output reg   [3:0] imem_addr,
+  output reg   [4:0] imem_addr,
   output reg  [15:0] imem_wdata,
   output reg         tx_wr_en,
   output reg   [7:0] tx_wdata,
@@ -565,6 +596,7 @@ module spi_host_if (
   localparam CMD_WRITE_TX   = 4'h2;
   localparam CMD_READ_RX    = 4'h3;
   localparam CMD_CTRL       = 4'h4;
+  localparam CMD_WRITE_IMEM_HI = 4'h5;  // WRITE_IMEM starting at 16 + a
 
   // 2-flop synchronizers; a third sck/cs_n flop gives edge detection.
   // mosi uses the same depth so it lines up with sck.
@@ -582,7 +614,7 @@ module spi_host_if (
   reg [7:0] tx_shift;
   reg       have_cmd;   // command byte received this transaction
   reg [3:0] cmd_op;
-  reg [3:0] addr;       // WRITE_IMEM word address
+  reg [4:0] addr;       // WRITE_IMEM word address
   reg [7:0] hi_byte;    // WRITE_IMEM high byte waiting for its low byte
   reg       hi_valid;
   reg       load_next;  // byte boundary: load tx_shift on the next sck fall
@@ -665,7 +697,7 @@ module spi_host_if (
           if (!have_cmd) begin
             have_cmd <= 1'b1;
             cmd_op   <= rx_byte[7:4];
-            addr     <= rx_byte[3:0];
+            addr     <= {rx_byte[7:4] == CMD_WRITE_IMEM_HI, rx_byte[3:0]};
             case (rx_byte[7:4])
               CMD_STATUS: begin
                 tx_ovf <= 1'b0;
@@ -681,7 +713,7 @@ module spi_host_if (
             endcase
           end else begin
             case (cmd_op)
-              CMD_WRITE_IMEM: begin
+              CMD_WRITE_IMEM, CMD_WRITE_IMEM_HI: begin
                 if (!hi_valid) begin
                   hi_byte  <= rx_byte;
                   hi_valid <= 1'b1;

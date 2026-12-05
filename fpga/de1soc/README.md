@@ -18,6 +18,21 @@ quartus_pgm -m jtag -o "p;output_files/de1soc.sof@2"   # the FPGA is device 2 af
 
 `jtagconfig` lists the JTAG chain if `@2` is wrong for your setup.
 
+From WSL with Quartus Prime Lite installed on Windows, [build_wsl.sh](build_wsl.sh) does the same:
+
+```sh
+fpga/de1soc/build_wsl.sh            # compile (about 5 minutes); checks timing
+fpga/de1soc/build_wsl.sh jtag       # is the board connected?
+fpga/de1soc/build_wsl.sh program    # load the bitstream
+```
+
+The build uses 2% of the Cyclone V and meets timing on both clocks. The Standard edition of Quartus
+needs a license; set `QUARTUS` to point the script at a different install.
+
+The ESP32's USB serial port isn't visible inside WSL by default. Either run `mpremote` from Windows,
+or attach the port to WSL from an administrator PowerShell with `usbipd bind --busid <id>` (once)
+and `usbipd attach --wsl --busid <id>`. `usbipd list` shows the bus IDs.
+
 ## Board controls
 
 | Control | Function |
@@ -70,7 +85,7 @@ The FPGA's weak pull-ups are too weak for 100 kHz I2C.
 | 2 | UART: chip B's RX is chip A's TX (`uo[0]`) |
 | 3 | SPI: chip B's MOSI, SCK and CS_N are chip A's `uo[2:0]`, and chip A's MISO is chip B's `uo[0]` |
 
-Signals from the header into the chips (`A_UI*`, `SDA`) go through 2-flop synchronizers, so they arrive 2 clocks late. The links inside the FPGA connect directly, the way two chips on a board would.
+Signals from the header (`A_UI*`, `SDA`) go straight into the chips, which synchronize their inputs themselves (2 clocks), as the ASIC does. The links inside the FPGA connect directly, the way two chips on a board would.
 
 ## Running the tests
 
@@ -90,7 +105,7 @@ mpremote run host/esp32/rig_test.py
 | `test_i2c_loopback` | Chip A `I2C_CONTROLLER` writes to chip B `I2C_TARGET` (link 1) |
 | `test_uart_tx_to_esp32` | Chip A `UART_TX` sends to the ESP32 UART |
 | `test_uart_rx_from_esp32` | The ESP32 UART sends to chip A `UART_RX` |
-| `test_i2c_target_from_esp32` | The ESP32 I2C controller writes to chip A `I2C_TARGET` |
+| `test_i2c_target_from_esp32` | The ESP32 I2C controller writes to chip A `I2C_TARGET`, twice, with no re-arming in between |
 | `test_i2c_controller_to_esp32` | Chip A `I2C_CONTROLLER` writes to an ESP32 `machine.I2CTarget`. Skipped if your MicroPython doesn't have one |
 | `test_spi_target_from_esp32` | An ESP32 `SoftSPI` controller exchanges data with chip A `SPI_TARGET` |
 

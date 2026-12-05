@@ -13,7 +13,7 @@ OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_PUSH, OP_MOV, OP_IRQ, OP_SET = range(8)
 OP_NAMES = ["JMP", "WAIT", "IN", "OUT", "PUSH", "MOV", "IRQ", "SET"]
 UNIMPLEMENTED_OPS = (OP_IRQ,)
 
-JMP_CONDS = ["", "!X", "X--", "!Y", "Y--", "X!=Y", "PIN", "!OSRE"]
+JMP_CONDS = ["", "!X", "X--", "!Y", "Y--", "X!=Y", "PIN0", "PIN1"]
 IN_SRCS = ["PINS", "X", "Y", "NULL", "RSVD4", "RSVD5", "ISR", "OSR"]
 OUT_DESTS = ["PINS", "X", "Y", "NULL", "PINDIRS", "PC", "ISR", "EXEC"]
 SET_DESTS = ["PINS", "X", "Y", "RSVD3", "PINDIRS", "RSVD5", "RSVD6", "RSVD7"]
@@ -25,7 +25,7 @@ FIFO_DEPTH = 4
 
 DEVIATIONS = [
     "JMP X--/Y-- does not decrement when the register is already 0 (RP2040 wraps to all-ones)",
-    "JMP PIN and JMP !OSRE fall through unconditionally",
+    "JMP conditions 6/7 are PIN0/PIN1 (jump if pin 0/1 is high); RP2040 has PIN (configurable pin) and !OSRE"
     "WAIT ignores the source field and always waits on pin[index[2:0]]",
     "Side-set is fixed at one optional pin (pin 1 = uo_out[1]); delay is 0-7 cycles",
     "ISR/OSR are 8-bit (RP2040 uses 32-bit)",
@@ -34,7 +34,13 @@ DEVIATIONS = [
     "IRQ is a no-op that only advances PC (no IRQ flags)",
     "SET PINS zero-extends the 5-bit immediate, so uo_out[7:5] are cleared (RP2040 leaves them alone)",
     "PINDIRS[0] makes pin 0 open drain on uio[7]; PINDIRS[7:1] have no effect",
+    "Output pins reset to 0xFF (idle high), not 0",
+    "Input pins pass through a 2-flop synchronizer, so the SM sees them 2 cycles late",
 ]
+
+PINS_RESET = 0xFF
+SYNC_STAGES = 2
+SYNC_RESET = (0x00, 1)  # (ui_in, uio_in[7]) held in the synchronizer during reset
 
 
 class ModelError(Exception):
@@ -146,7 +152,7 @@ class PioState:
     y: int = 0
     isr: int = 0
     osr: int = 0
-    pins_out: int = 0
+    pins_out: int = PINS_RESET
     pins_oe: int = 0
     isr_count: int = 0
     osr_count: int = 0
@@ -165,12 +171,14 @@ class PioState:
 
 @dataclass
 class PioModel:
-    imem_depth: int = 16
+    imem_depth: int = 32
     state: PioState = field(default_factory=PioState)
     imem: list = field(default_factory=list)
     coverage: Counter = field(default_factory=Counter)
     tx_fifo: deque = field(default_factory=lambda: deque(maxlen=FIFO_DEPTH))
     rx_fifo: deque = field(default_factory=lambda: deque(maxlen=FIFO_DEPTH))
+    # Input synchronizer, newest first: the SM reads the last stage
+    sync: list = field(default_factory=lambda: [SYNC_RESET] * SYNC_STAGES)
 
     def __post_init__(self):
         if not self.imem:
@@ -183,6 +191,7 @@ class PioModel:
 
     def reset(self):
         self.state = PioState()
+        self.sync = [SYNC_RESET] * SYNC_STAGES
         self.tx_fifo.clear()
         self.rx_fifo.clear()
 
@@ -215,9 +224,14 @@ class PioModel:
         return self.imem[self.state.pc]
 
     def step(self, ui_in, uio7=0):
-        """Execute one clock edge with `ui_in` and `uio_in[7]` sampled at that edge."""
+        """Execute one clock edge with `ui_in` and `uio_in[7]` sampled at that edge.
+
+        The SM sees the inputs from SYNC_STAGES edges earlier; these ones enter
+        the synchronizer."""
         s = self.state
-        ui_in = pins_in(s, ui_in, uio7)
+        synced_ui, synced_uio7 = self.sync[-1]
+        self.sync = [(ui_in & 0xFF, uio7 & 1)] + self.sync[:-1]
+        ui_in = pins_in(s, synced_ui, synced_uio7)
         instr = self.current_instr()
         if s.delay_cnt:
             s.delay_cnt -= 1
@@ -249,8 +263,8 @@ class PioModel:
                     s.y = (s.y - 1) & 0xFF
             elif sel == 5:
                 taken = s.x != s.y
-            else:
-                taken = False
+            else:  # PIN0 / PIN1
+                taken = bool((ui_in >> (sel - 6)) & 1)
             self.coverage[("JMP", JMP_CONDS[sel] or "ALWAYS", "taken" if taken else "not_taken")] += 1
             s.pc = (low & pc_mask) if taken else next_pc
 
@@ -388,7 +402,7 @@ class PioModel:
 def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov_pc=True):
     goals = set()
     for cond in ["ALWAYS"] + JMP_CONDS[1:]:
-        outcomes = ["taken"] if cond == "ALWAYS" else ["not_taken"] if cond in ("PIN", "!OSRE") else ["taken", "not_taken"]
+        outcomes = ["taken"] if cond == "ALWAYS" else ["taken", "not_taken"]
         goals |= {("JMP", cond, o) for o in outcomes}
     goals |= {("WAIT", f"pol{p}", o) for p in (0, 1) for o in ("stall", "release")}
     goals |= {("IN", s) for s in IN_SRCS}

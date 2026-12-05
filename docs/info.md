@@ -15,7 +15,7 @@ programs for UART, SPI (controller and target) and I2C (controller and target) a
 
 The state machine has:
 
-- A 16-word × 16-bit instruction memory. The program survives `rst_n`.
+- A 32-word × 16-bit instruction memory. The program survives `rst_n`.
 - 8-bit `X` and `Y` scratch registers.
 - An 8-bit input shift register (ISR) and output shift register (OSR).
 - A 4-entry TX FIFO (host → state machine, read with `PULL`) and a 4-entry RX FIFO (state machine → host, written with `PUSH`).
@@ -24,7 +24,7 @@ Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]
 
 | Opcode | Instruction | Summary |
 |--------|-------------|---------|
-| `000`  | `JMP`       | Jump always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y` |
+| `000`  | `JMP`       | Jump always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y`, `PIN0` (pin 0 high), `PIN1` (pin 1 high) |
 | `001`  | `WAIT`      | Stall until pin `index` matches the polarity |
 | `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / ISR / OSR into the ISR |
 | `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR |
@@ -63,14 +63,15 @@ to both transmit and receive, such as I2C SDA or a single-wire UART, pin 0 can a
   line instead of `ui_in[0]`. The program sees the bus as it really is, including another device pulling it low.
 - `uo_out[0]` still shows the value written to pin 0.
 
-Set pin 0 high before setting `PINDIRS[0]`. Otherwise the line is pulled low for a cycle, because pins reset to 0.
+All output pins reset high (`0xFF`), on `rst_n` and on a CTRL state machine reset. High is the idle level of UART
+TX, SPI `CS_N`, I2C SCL and a released SDA, so nothing looks active before a program runs. Because pin 0 is
+already high, setting `PINDIRS[0]` leaves the open-drain line released. If a program clears pin 0 first, set it
+high again before setting `PINDIRS[0]`, or the line is pulled low for a cycle.
 
-All pins reset to 0. Until a program sets them, outputs are low. For example, an SPI controller's `CS_N` looks
-asserted until the program's first `SET`.
-
-`ui_in` and `uio[7]` go straight into the state machine without synchronizers. Inputs from another clock domain
-can therefore be sampled while they change. The protocol programs tolerate a sample landing one cycle either
-way, but keep external signals well inside the bit timing.
+`ui_in` and `uio[7]` pass through 2-flop synchronizers, so inputs from another clock domain are safe to sample.
+The state machine sees every input 2 cycles after it changes: a `WAIT` completes 3 cycles after its pin changes,
+and a pin 0 read sees the state machine's own open-drain drive 2 cycles late. The protocol programs' timing
+allows for this, including two chips talking to each other, where the delay applies at both ends.
 
 The `uio` pins are an SPI host interface, laid out as a standard SPI Pmod. The host uses it to load the program,
 write the TX FIFO, read the RX FIFO, and start or stop the state machine.
@@ -97,7 +98,8 @@ shifts in, `MISO` returns the status byte.
 | Command | Name | Following bytes | Effect |
 |---------|------|-----------------|--------|
 | `0x00` | STATUS | none | Clears the sticky `TX_OVF` and `RX_UDF` flags after reporting them |
-| `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 16). Allowed while running |
+| `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32). Allowed while running |
+| `0x5a` | WRITE_IMEM | `{hi, lo}` per word | The same, starting at address `16 + a` |
 | `0x20` | WRITE_TX | data bytes | Pushes each byte into the TX FIFO. A byte sent while the FIFO is full is dropped and sets `TX_OVF` |
 | `0x30` | READ_RX | one dummy byte per byte read | Pops one byte from the RX FIFO per byte clocked out. Reads while empty return `0x00` and set `RX_UDF` |
 | `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins; not the program). `c[3]`: flush both FIFOs |
@@ -115,33 +117,44 @@ FIFO as soon as its first bit is clocked out, so aborting partway through a byte
 
 [`host/pioemu.py`](../host/pioemu.py) contains six programs, an assembler, and the helpers that frame each
 program's FIFO data. It runs unchanged on CPython and MicroPython. Every program runs at one bit per 10 clock
-cycles, which is 5 MHz at a 50 MHz clock, and fits in the 16-word instruction memory.
+cycles, which is 5 MHz at a 50 MHz clock, and fits in the 32-word instruction memory.
 
 | Program | Words | Outputs | Inputs | Host writes (TX FIFO) | Host reads (RX FIFO) |
 |---------|-------|---------|--------|------------------------|----------------------|
 | `UART_TX` | 8 | `uo[0]` TX | | Data bytes | |
 | `UART_RX` | 9 | | `ui[0]` RX | | Received bytes |
 | `SPI_CONTROLLER` | 14 | `uo[0]` MOSI, `uo[1]` SCK, `uo[2]` CS_N | `ui[0]` MISO | `spi_frame(data)`: count − 1, then data | One byte read on MISO per byte sent |
-| `SPI_TARGET` | 11 | `uo[0]` MISO | `ui[0]` MOSI, `ui[1]` SCK, `ui[2]` CS_N | Reply bytes (0x00 when empty) | Bytes received on MOSI |
+| `SPI_TARGET` | 13 | `uo[0]` MISO | `ui[0]` MOSI, `ui[1]` SCK, `ui[2]` CS_N | Reply bytes (0x00 when empty) | Bytes received on MOSI |
 | `I2C_CONTROLLER` | 15 | `uio[7]` SDA (open drain), `uo[1]` SCL | | `i2c_frame(writes, reads)`: bit count − 1, then the packed bitstream | Every bit sampled on SDA; `i2c_decode()` gives the ACKs and read data |
-| `I2C_TARGET` | 15 | `uio[7]` SDA (open drain) | `ui[1]` SCL | | Each received byte, address first |
+| `I2C_TARGET` | 28 | `uio[7]` SDA (open drain) | `ui[1]` SCL | | Each received byte, address first |
 
 **UART** is 8N1, LSB first. `UART_TX` sends bytes back to back while its FIFO has data. `UART_RX` samples the middle
 of each bit and waits for the stop bit before looking for the next start bit.
 
 **SPI** is mode 0, MSB first. The controller keeps `CS_N` low for a whole frame and transfers in both directions at
-once. If the host falls behind, the controller pauses with SCK low, which SPI allows. The target needs about 8
-clock cycles between the last SCK fall of one byte and the first rise of the next; the controller leaves 10.
+once. If the host falls behind, the controller pauses with SCK low, which SPI allows. The target moves MISO to
+the next bit 6 cycles after each SCK rise, which is 1 cycle after the fall at the full rate. It needs at least 10
+cycles from `CS_N` falling to the first SCK rise, and about 8 cycles between the last SCK fall of one byte and
+the first rise of the next. The controller leaves 14 and 10.
 
 **I2C** uses `uio[7]` for SDA (open drain; it needs a pull-up) and drives SCL push-pull on `uo[1]`. The controller
 sends START, clocks out the host's bitstream, then sends STOP. The bitstream holds each written byte followed by a
 released ACK slot, and each read byte as 8 released bits followed by the controller's ACK or NACK. Every bit is
-sampled at its SCL rise and returned through the RX FIFO, so the host gets the target's ACKs and any read data.
+sampled at the end of SCL high, 4 cycles after the rise, and returned through the RX FIFO, so the host gets the
+target's ACKs and any read data. Sampling late leaves room for a target that drives its ACK a few cycles after
+SCL falls, such as a second chip.
 If the host can't keep up with a transaction longer than the TX FIFO, SCL is held low (or high, at an RX FIFO
 stall) until it catches up. Repeated START isn't supported; use STOP and a new START.
 
-The I2C target only receives. It ACKs every byte, including any address, and doesn't detect STOP. Its host
-re-arms it between transactions with CTRL `0x45` (reset and run).
+The I2C target only receives. It ACKs every byte, including any address, and pushes each byte, address
+first, into the RX FIFO. It follows the bus on its own, with no re-arming between transactions. While SCL is
+high it watches SDA with `JMP PIN0`/`JMP PIN1`: SDA rising is a STOP, which returns it to idle, and SDA falling
+is a repeated START, which starts a new address byte. Two limits come from the timing:
+
+- It doesn't watch the 8th bit of each byte, because its ACK has to be on SDA before the next SCL rise. STOP
+  and repeated START normally come after an ACK, so they are seen. A controller that aborts a byte with a STOP
+  on its 8th bit confuses the target until the next START.
+- SDA must change at least one clock cycle after SCL falls. `I2C_CONTROLLER` waits 2.
 
 ## How to test
 

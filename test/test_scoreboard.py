@@ -248,7 +248,8 @@ async def test_random_programs(dut):
 
 def keeps_pc_in_imem(model, word):
     for ui_in in (0x00, 0xFF):
-        trial = PioModel(imem_depth=model.imem_depth, state=replace(model.state), imem=list(model.imem))
+        trial = PioModel(imem_depth=model.imem_depth, state=replace(model.state), imem=list(model.imem),
+                         sync=list(model.sync))
         trial.imem[model.state.pc] = word
         trial.step(ui_in, ~ui_in & 1)
         if trial.state.pc >= model.imem_depth:

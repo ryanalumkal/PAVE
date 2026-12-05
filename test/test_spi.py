@@ -97,12 +97,26 @@ async def test_imem_burst_load_and_run(dut):
 
 @cocotb.test()
 async def test_imem_address_wraps(dut):
-    """A burst starting at 15 wraps to 0: one transaction writes words 15 and 0."""
+    """WRITE_IMEM_HI (0x5f) starts at word 31; the burst wraps to word 0."""
     await reset(dut)
-    await spi_write_imem(dut, 15, [set_pins(0x0B), jmp(15)])
+    await spi_write_imem(dut, 31, [set_pins(0x0B), jmp(31)])
+    assert dut.user_project.instruction_memory[31].value == set_pins(0x0B)
+    assert dut.user_project.instruction_memory[0].value == jmp(31)
     await spi_ctrl(dut, CTRL_RUN)
     await ClockCycles(dut.clk, 5)
     assert dut.uo_out.value == 0x0B
+
+
+@cocotb.test()
+async def test_imem_burst_crosses_16(dut):
+    """A WRITE_IMEM (0x1f) burst from word 15 carries on into the upper half."""
+    await reset(dut)
+    await spi_write_imem(dut, 0, [jmp(15)])
+    await spi_write_imem(dut, 15, [jmp(16), set_pins(0x15), jmp(17)])
+    await spi_ctrl(dut, CTRL_RUN)
+    await ClockCycles(dut.clk, 6)
+    assert dut.uo_out.value == 0x15
+    assert dut.user_project.pc.value == 17
 
 
 @cocotb.test()
@@ -219,7 +233,7 @@ async def test_ctrl_sm_reset_and_fifo_flush(dut):
     assert dut.uo_out.value == 0x1F
 
     await spi_ctrl(dut, CTRL_SM_RST)
-    assert dut.uo_out.value == 0
+    assert dut.uo_out.value == 0xFF  # pins back to their reset value
     assert await spi_status(dut) & ST_RUNNING == 0
 
     await spi_write_tx(dut, [0x42])

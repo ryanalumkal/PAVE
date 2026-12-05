@@ -19,10 +19,14 @@
   reg        f_stall;    // the instruction issued at the last edge stalled
   reg [2:0]  f_delay_cnt;
   reg [15:0] f_instr;
-  reg [3:0]  f_pc;
+  reg [4:0]  f_pc;
   reg [7:0]  f_x, f_y, f_isr, f_osr, f_pins_out, f_pins_oe;
   reg        f_wait_cond;
+  reg [7:0]  f_sm_in;
   reg [3:0]  f_count;
+  reg        f_live_q;   // f_live held at the last edge too
+  reg [7:0]  f_ui_q1, f_ui_q2;   // ui_in one and two edges ago
+  reg        f_sda_q1, f_sda_q2; // uio_in[7] one and two edges ago
 
   always @(posedge clk) begin
     f_past_valid <= 1'b1;
@@ -41,7 +45,13 @@
     f_pins_out   <= pins_out;
     f_pins_oe    <= pins_oe;
     f_wait_cond  <= wait_cond;
+    f_sm_in      <= sm_in;
     f_count      <= in_count;
+    f_live_q     <= f_live;
+    f_ui_q1      <= ui_in;
+    f_ui_q2      <= f_ui_q1;
+    f_sda_q1     <= uio_in[7];
+    f_sda_q2     <= f_sda_q1;
   end
 
   wire [2:0] f_op   = f_instr[15:13];
@@ -67,18 +77,24 @@
     p_od_drives_low_only: assert (uio_out[7] == 1'b0);
     p_od_enable: assert (uio_oe[7] == (pins_oe[0] && !pins_out[0]));
     // pin 0 reads the line it drives while open drain, ui_in[0] otherwise
-    p_od_readback: assert (sm_in[0] == (pins_oe[0] ? uio_in[7] : ui_in[0]) &&
-                           sm_in[7:1] == ui_in[7:1]);
+    // (both through the input synchronizer)
+    p_od_readback: assert (sm_in[0] == (pins_oe[0] ? sda_sync : ui_sync[0]) &&
+                           sm_in[7:1] == ui_sync[7:1]);
+    // the synchronizer delays every input by exactly 2 clock edges
+    if (f_live && f_live_q)
+      p_sync_two_cycles: assert (ui_sync == f_ui_q2 && sda_sync == f_sda_q2);
 
     // ---- Reset -----------------------------------------------------------
     if (!rst_n)
+      p_reset_syncs: assert (ui_sync == 8'h00 && sda_sync == 1'b1);
+    if (!rst_n)
       p_reset_clears_state: assert (pc == 0 && x == 0 && y == 0 && isr == 0 && osr == 0 &&
-                                    pins_out == 0 && pins_oe == 0);
+                                    pins_out == PINS_RESET && pins_oe == 0);
 
     // ---- CTRL soft reset clears the SM like rst_n ----------------------------
     if (f_live && f_sm_rst)
       p_sm_rst_clears_state: assert (pc == 0 && x == 0 && y == 0 && isr == 0 && osr == 0 &&
-                                     pins_out == 0 && pins_oe == 0);
+                                     pins_out == PINS_RESET && pins_oe == 0);
 
     // ---- A halted or delaying SM holds all of its state ----------------------
     if (f_live && !f_exec && !f_sm_rst)
@@ -105,7 +121,7 @@
       //      advances by one (IRQ included: it is a no-op) --------------------
       if (f_op != F_JMP && f_op != F_WAIT && f_op != F_PUSHPULL &&
           !((f_op == F_OUT || f_op == F_MOV) && f_sel == F_DEST_PC))
-        p_pc_advances: assert (pc == f_pc + 4'd1);
+        p_pc_advances: assert (pc == f_pc + 5'd1);
 
       // ---- WAIT stalls without side effects ---------------------------------
       if (f_op == F_WAIT && !f_wait_cond)
@@ -118,6 +134,10 @@
         p_out_shifts_osr: assert (osr == (f_osr >> f_count));
       if (f_op == F_IN && f_sel != 3'd4 && f_sel != 3'd5)
         p_in_shifts_isr: assert ((isr >> f_count) == (f_isr & (8'hFF >> f_count)));
+
+      // ---- JMP PIN0 / PIN1 jump exactly when that (synchronized) pin is high
+      if (f_op == F_JMP && f_sel[2:1] == 2'b11)
+        p_jmp_pin: assert (pc == (f_sm_in[f_sel[0]] ? f_instr[4:0] : f_pc + 5'd1));
 
       // ---- JMP X--/Y-- never underflow (documents a deviation from RP2040) --
       if (f_op == F_JMP && f_sel == 3'd2)

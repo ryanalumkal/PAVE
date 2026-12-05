@@ -8,7 +8,7 @@ tt_submission
 src/user_config.json
 src/config_merged.json
 test/sim_build
-test/__pycache__/
+__pycache__/
 test/results.xml
 test/results_pair.xml
 test/results_de1soc.xml

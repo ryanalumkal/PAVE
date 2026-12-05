@@ -24,7 +24,7 @@ from bus_models import (
     uart_send,
 )
 from host_ops import Host, i2c_transaction, preload, start, stream, wait_idle
-from spi_host import spi_ctrl, spi_idle
+from spi_host import spi_ctrl, spi_idle, spi_status
 
 LINK_NONE, LINK_I2C, LINK_UART, LINK_SPI = 0, 1, 2, 3
 
@@ -300,7 +300,8 @@ async def test_i2c_controller_long_write(dut):
 
 @cocotb.test()
 async def test_i2c_target(dut):
-    """I2C_TARGET receives from a software controller and ACKs every byte."""
+    """I2C_TARGET receives from a software controller and ACKs every byte. It finds
+    each STOP on its own: no re-arming between transactions."""
     tb = dut
     a, _ = await setup(tb)
     set_bit(tb.a_ui_ext, 1, 1)  # SCL idles high
@@ -313,9 +314,52 @@ async def test_i2c_target(dut):
             tb.clk, lambda v: set_bit(tb.a_ui_ext, 1, v), pull_sda(tb), lambda: sda_of(tb), writes)
         assert acks == [True] * len(writes)
         assert await stream(a, n_rx=len(writes)) == writes
-        await spi_ctrl(a, P.CTRL_REARM)  # it does not detect STOP
     assert [[b for b, _ in t] for t in mon.transactions] == [[ADDR << 1, 0x10, 0x9C], [0x33, 0x00, 0xFF, 0x81]]
     no_errors(mon)
+
+
+@cocotb.test()
+async def test_i2c_target_repeated_start_and_stop(dut):
+    """A repeated START mid-transaction restarts the address byte; a STOP in the
+    middle of a byte is dropped without disturbing the next transaction."""
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 1, 1)
+    await start(a, P.I2C_TARGET)
+    scl = lambda v: set_bit(tb.a_ui_ext, 1, v)  # noqa: E731
+
+    # Write, repeated START, write, STOP
+    first, second = [ADDR << 1, 0x01], [ADDR << 1, 0x7E, 0x80]
+    acks = await i2c_controller_transaction(tb.clk, scl, pull_sda(tb), lambda: sda_of(tb), first, stop=False)
+    assert await stream(a, n_rx=2) == first  # the RX FIFO holds 4: read as we go
+    acks += await i2c_controller_transaction(tb.clk, scl, pull_sda(tb), lambda: sda_of(tb), second)
+    assert acks == [True] * 5
+    assert await stream(a, n_rx=3) == second
+
+    # START, three bits, STOP: the partial byte is never pushed
+    pull_sda(tb)(True)
+    await ClockCycles(tb.clk, BIT // 2)
+    scl(0)
+    for bit in (1, 0, 0):
+        await ClockCycles(tb.clk, 1)
+        pull_sda(tb)(not bit)
+        await ClockCycles(tb.clk, BIT // 2 - 1)
+        scl(1)
+        await ClockCycles(tb.clk, BIT // 2)
+        scl(0)
+    await ClockCycles(tb.clk, 1)
+    pull_sda(tb)(True)
+    await ClockCycles(tb.clk, BIT // 2 - 1)
+    scl(1)
+    await ClockCycles(tb.clk, BIT // 2)
+    pull_sda(tb)(False)  # STOP
+    await ClockCycles(tb.clk, 2 * BIT)
+    assert await spi_status(a) & P.ST_RX_EMPTY
+
+    writes = [ADDR << 1, 0x42]
+    acks = await i2c_controller_transaction(tb.clk, scl, pull_sda(tb), lambda: sda_of(tb), writes)
+    assert acks == [True, True]
+    assert await stream(a, n_rx=2) == writes
 
 
 @cocotb.test()
@@ -333,7 +377,6 @@ async def test_i2c_loopback(dut):
         acks, _ = await i2c_transaction(a, writes)
         assert acks == [True] * len(writes)
         assert await stream(b, n_rx=len(writes)) == writes
-        await spi_ctrl(b, P.CTRL_REARM)
     assert [[b for b, _ in t] for t in mon.transactions] == [[ADDR << 1, 0x10, 0x9C], [ADDR << 1, 0x11]]
     check_scl(mon)
     no_errors(mon)

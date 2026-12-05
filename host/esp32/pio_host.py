@@ -75,7 +75,7 @@ class PioHost:
         self.status()  # clear the sticky flags
 
     def load(self, program):
-        """Write a program (padded to 16 words) and run it from address 0."""
+        """Write a program (padded to 32 words) and run it from address 0."""
         self.write_imem(0, P.padded(program))
         self.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
 

@@ -8,8 +8,14 @@ it to the ESP32 next to host/esp32/pio_host.py). It has no dependencies.
 Contents:
   - SPI host interface: command bytes, CTRL bits, status bits, payload builders
   - Assembler: one function per instruction, each taking delay= and side=
-  - Programs: UART_TX, UART_RX, SPI_CONTROLLER, SPI_TARGET, I2C_CONTROLLER, I2C_TARGET
-  - Framing: spi_frame(), i2c_frame(), i2c_decode()
+  - Programs: UART_TX, UART_RX, SPI_CONTROLLER, SPI_TARGET, I2C_CONTROLLER, I2C_TARGET,
+    and uart_tx_program() / uart_rx_program() for other UART frame formats
+  - Framing: spi_frame(), i2c_frame(), i2c_decode(), uart_tx_bytes(), uart_rx_decode()
+  - Driver helpers (generators of SPI transactions): run(), arun(), fifo_stream(), load()
+
+More protocols, each a module of its own: usbpio (low-speed USB), canpio
+(CAN), jtagpio (JTAG), swdpio (SWD), ps2pio (PS/2), ethpio (Manchester-coded
+Ethernet frames).
 
 Every program runs at a bit rate of clk/10 (one SCL / SCK / UART bit = 10 clock
 cycles) and fits the 32-word instruction memory.
@@ -717,6 +723,244 @@ UART_RX_BITCLK = [
     wait_bit(),                 # 9: middle of the stop bit
     jmp(0),                     # 10
 ]
+
+# ---------------------------------------------------------------------------
+# UART frame formats other than 8N1: 5-9 data bits, parity N/E/O/M/S, 1, 1.5
+# or 2 stop bits ("7N2", "9N1", "8E1", "5O1.5"), 1 bit = 10 clk. The host does
+# the parity: the chip moves bits, and parity is a property of the data.
+# ---------------------------------------------------------------------------
+
+
+def uart_format(fmt):
+    """"7N2" -> (data bits, parity letter, stop bits)."""
+    fmt = fmt.upper()
+    data, parity, stop = int(fmt[0]), fmt[1], float(fmt[2:])
+    assert 5 <= data <= 9, "5 to 9 data bits"
+    assert parity in "NEOMS", "parity N, E, O, M(ark) or S(pace)"
+    assert stop in (1, 1.5, 2), "1, 1.5 or 2 stop bits (0 leaves no idle level to find the next start bit)"
+    return data, parity, stop
+
+
+def _uart_nbits(fmt):
+    data, parity, _ = uart_format(fmt)
+    return data + (parity != "N")  # bits after the start bit, before the stop bit
+
+
+def _uart_parity(value, data, parity):
+    ones = bin(value & ((1 << data) - 1)).count("1")
+    return {"E": ones & 1, "O": 1 - (ones & 1), "M": 1, "S": 0}[parity]
+
+
+def _delay_words(cycles, first, last_jmp):
+    """Words lasting `cycles` cycles in all (2-24): first(delay), any NOPs,
+    then last_jmp(delay); each word lasts 1-8 cycles."""
+    chunks, left = [], cycles
+    while left > 0:
+        chunks.append(min(8, left))
+        left -= chunks[-1]
+    if len(chunks) == 1:  # first and last_jmp both needed
+        chunks = [chunks[0] - 1, 1]
+    words = [first(chunks[0] - 1)]
+    words += [mov(NULL, NULL, delay=c - 1) for c in chunks[1:-1]]
+    return words + [last_jmp(chunks[-1] - 1)]
+
+
+def uart_tx_program(fmt="8N1"):
+    """Transmitter for any frame format, on uo[0]. Host: write uart_tx_bytes().
+    Formats with more than 8 bits after the start bit (9 data bits, or 8 plus
+    parity) take two FIFO bytes per character; keep the FIFO fed (the second
+    is pulled mid-character)."""
+    n = _uart_nbits(fmt)
+    stop_cycles = round(uart_format(fmt)[2] * BIT_CYCLES)
+    prog = [
+        set_(PINS, 1),               # 0: idle high
+        pull(),                      # 1: next character (bits 0-7)
+        set_(PINS, 0, delay=7),      # 2: start bit: 8 cycles here + 2 below
+        set_(Y, n - 1),              # 3
+        pull(ife=1),                 # 4: bits 8-9 of a long character (1 cycle,
+        out(PINS, 1, delay=7),       # 5:   counted in the bit before): data or
+        jmp(4, Y_DEC),               # 6:   parity bit, LSB first, 10 cycles each
+        mov(NULL, NULL),             # 7: the last bit's 10th cycle (no PULL IfE)
+    ]
+    # stop: SET PINS 1, NOPs, JMP 1, then PULL's cycle: stop_cycles in all
+    prog += _delay_words(stop_cycles - 1, lambda d: set_(PINS, 1, delay=d), lambda d: jmp(1, delay=d))
+    return prog
+
+
+def uart_rx_program(fmt="8N1"):
+    """Receiver for any frame format, on ui[0]. Samples each bit in its middle,
+    including the first stop bit, so the host can check parity and framing.
+    Pushes ceil((n + 1) / 8) bytes per character, n = data + parity bits
+    (decode with uart_rx_decode()); back-to-back characters are fine."""
+    n = _uart_nbits(fmt)
+    return [
+        wait(0, 0),                  # 0: start bit
+        set_(Y, n - 1, delay=7),     # 1
+        mov(ISR, NULL, delay=2),     # 2: middle of bit 0 is 12 cycles after WAIT completes
+        in_(PINS, 1, delay=7),       # 3: sample (first bit ends up highest)
+        push(iff=1, blk=0),          # 4: every 8 bits -> RX FIFO
+        jmp(3, Y_DEC),               # 5: 10 cycles per bit
+        in_(PINS, 1),                # 6: the middle of the stop bit
+        push(blk=0),                 # 7: the rest (1-8 bits; count back to 0)
+        wait(1, 0),                  # 8: a 0 stop bit (break, framing error): wait for idle
+        jmp(0),                      # 9
+    ]
+
+
+def uart_tx_bytes(chars, fmt="8N1"):
+    """TX FIFO bytes for uart_tx_program(fmt): each character's data bits and
+    parity bit, LSB first, in one byte, or two when there are more than 8."""
+    data, parity, _ = uart_format(fmt)
+    out_ = []
+    for c in chars:
+        v = c & ((1 << data) - 1)
+        if parity != "N":
+            v |= _uart_parity(c, data, parity) << data
+        out_.append(v & 0xFF)
+        if data + (parity != "N") > 8:
+            out_.append(v >> 8)
+    return out_
+
+
+def uart_rx_count(nchars, fmt="8N1"):
+    """RX FIFO bytes uart_rx_program(fmt) pushes for nchars characters."""
+    return nchars * ((_uart_nbits(fmt) + 1 + 7) // 8)
+
+
+def uart_rx_decode(rx_bytes, fmt="8N1"):
+    """[(value, parity_ok, stop_ok)] from uart_rx_program(fmt)'s RX bytes."""
+    data, parity, _ = uart_format(fmt)
+    m = _uart_nbits(fmt) + 1  # bits sampled per character
+    per = (m + 7) // 8
+    assert len(rx_bytes) % per == 0, "a whole number of characters"
+    chars = []
+    for i in range(0, len(rx_bytes), per):
+        bits = []
+        chunk = rx_bytes[i:i + per]
+        for k, byte in enumerate(chunk):
+            nb = 8 if k < per - 1 else m - 8 * (per - 1)
+            bits += [(byte >> j) & 1 for j in range(nb - 1, -1, -1)]  # first sampled is highest
+        value = sum(b << j for j, b in enumerate(bits[:data]))
+        par_ok = parity == "N" or bits[data] == _uart_parity(value, data, parity)
+        chars.append((value, par_ok, bits[-1] == 1))
+    return chars
+
+
+# ---------------------------------------------------------------------------
+# Driver helpers. A driver operation is a generator that yields SPI
+# transactions (byte lists) and is sent each reply, so one driver runs from
+# cocotb (arun), the JTAG rig or an ESP32 (run).
+# ---------------------------------------------------------------------------
+
+
+def run(gen, xfer):
+    """Drive a generator with a blocking xfer(bytes) -> reply bytes."""
+    try:
+        tx = next(gen)
+        while True:
+            tx = gen.send(xfer(tx))
+    except StopIteration as e:
+        return e.value
+
+
+async def arun(gen, xfer):
+    """The same with an async xfer (cocotb)."""
+    try:
+        tx = next(gen)
+        while True:
+            tx = gen.send(await xfer(tx))
+    except StopIteration as e:
+        return e.value
+
+
+def fifo_stream(tx=(), n_rx=0, polls=5000):
+    """Feed the selected state machine's TX FIFO and drain its RX FIFO until
+    all of tx is written and n_rx bytes are read. Writes only while there is
+    room and reads only while there is data, so nothing is lost."""
+    tx, rx = list(tx), []
+    for _ in range(polls):
+        if not tx and len(rx) >= n_rx:
+            return rx
+        st = (yield cmd_status())[0]
+        if st & (ST_TX_OVF | ST_RX_UDF):
+            raise RuntimeError("FIFO error, status 0x%02x" % st)
+        if tx and not st & ST_TX_FULL:
+            k = min(len(tx), FIFO_DEPTH if st & ST_TX_EMPTY else 1)
+            yield cmd_write_tx(tx[:k])
+            tx = tx[k:]
+        if len(rx) < n_rx and not st & ST_RX_EMPTY:
+            rx += (yield cmd_read_rx(1))[1:]
+    raise TimeoutError("%d TX bytes unsent, %d/%d RX bytes read" % (len(tx), len(rx), n_rx))
+
+
+def fifo_preload(frame):
+    """Halt, fill the TX FIFO, resume: the program starts with the whole frame
+    queued, so its timing doesn't depend on the host. Returns what didn't fit."""
+    yield cmd_ctrl(0)
+    yield cmd_write_tx(frame[:FIFO_DEPTH])
+    yield cmd_ctrl(CTRL_RUN)
+    return list(frame[FIFO_DEPTH:])
+
+
+def read_all(limit=64):
+    """Whatever the selected state machine's RX FIFO holds (up to limit bytes)."""
+    out_ = []
+    for _ in range(limit):
+        if (yield cmd_status())[0] & ST_RX_EMPTY:
+            break
+        out_ += (yield cmd_read_rx(1))[1:]
+    return out_
+
+
+def load(program, sm=SM0, base=0, txn=False, run_=True):
+    """Halt, reset and flush state machine sm, write its program (a word list
+    for its home bank, or an Asm spanning banks of its block), set its pin
+    base and start it from its home bank's word 0 (unless run_ is False)."""
+    yield cmd_select(sm)
+    yield cmd_ctrl(CTRL_SM_RST | CTRL_FIFO_CLR)
+    home = 0 if sm in (SM0, SM2) else 1
+    banks = program.assemble() if isinstance(program, Asm) else {home: padded(program)}
+    for b in sorted(banks):
+        yield cmd_smcfg(base=base, bank=b, txn=txn)
+        yield cmd_write_imem(0, banks[b])
+    yield cmd_smcfg(base=base, bank=home if home in banks else min(banks), txn=txn)
+    yield cmd_ctrl(CTRL_SM_RST | (CTRL_RUN if run_ else 0))
+
+
+def exec_(*instrs):
+    """EXEC each instruction on the selected state machine(s), in order."""
+    for i in instrs:
+        yield cmd_exec(i)
+
+
+def rev8(v):
+    """Bit-reverse a byte (IN shifts left, so the first bit in lands in bit 7)."""
+    return int("{:08b}".format(v & 0xFF)[::-1], 2)
+
+
+def bits_lsb(data, n=None):
+    """Bytes -> bits, LSB of each byte first (n: keep only the first n)."""
+    bits = [(b >> i) & 1 for b in data for i in range(8)]
+    return bits if n is None else bits[:n]
+
+
+def pack_lsb(bits):
+    """Bits -> bytes, first bit in bit 0 (OUT shifts right)."""
+    return [sum(b << i for i, b in enumerate(bits[k:k + 8])) for k in range(0, len(bits), 8)]
+
+
+def unpack_in(rx_bytes, nbits):
+    """Bits sampled by a program that pushes every 8 IN PINS, 1 and then
+    flushes the rest: full bytes have the first bit in bit 7, the last byte
+    holds the remaining 1-8 bits in its low bits."""
+    full = (nbits - 1) // 8
+    bits = []
+    for b in rx_bytes[:full]:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    rest = nbits - 8 * full
+    last = rx_bytes[full]
+    return bits + [(last >> i) & 1 for i in range(rest - 1, -1, -1)]
+
 
 PROGRAMS = {
     "uart_tx": UART_TX,

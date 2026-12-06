@@ -304,6 +304,28 @@ async def test_i2c_controller_long_write(dut):
 
 
 @cocotb.test()
+async def test_i2c_controller_exact_bytes(dut):
+    """8 bytes is 72 bits, a whole number of RX bytes: the controller returns
+    exactly 9 bytes of samples (no extra flush byte), so the next transaction
+    starts clean. Then a read right after it."""
+    tb = dut
+    a, _ = await setup(tb)
+    target = I2cTargetModel(tb.clk, lambda: scl_of_a(tb), lambda: sda_of(tb), pull_sda(tb),
+                            address=ADDR, read_data=[0x3C])
+    cocotb.start_soon(target.run())
+    await start(a, P.I2C_CONTROLLER)
+    payload = [0x10, 0x00, 0xFF, 0x80, 0x01, 0x7E, 0xC3]
+    acks, _ = await i2c_transaction(a, [ADDR << 1] + payload)
+    assert acks == [True] * 8
+    await wait_idle(tb.clk, 2 * BIT)
+    assert await spi_status(a) & P.ST_RX_EMPTY, "a stray byte is left in the RX FIFO"
+    acks, data = await i2c_transaction(a, [(ADDR << 1) | 1], reads=1)
+    assert acks == [True] and data == [0x3C]
+    assert target.writes == [payload]
+    no_errors(target)
+
+
+@cocotb.test()
 async def test_i2c_target(dut):
     """I2C_TARGET receives from a software controller and ACKs every byte. It finds
     each STOP on its own: no re-arming between transactions."""

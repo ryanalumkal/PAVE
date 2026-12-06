@@ -521,6 +521,48 @@ both setups and send PINCFG and OWNER once for the two (`test/test_multi.py` sho
 dropped, and no error or overload frames are sent. A bad frame is dropped, and a lost or broken transmission is
 retried.
 
+### More protocols as programs
+
+These were added after the RTL was finished, as programs and host drivers only. Each module's docstring has
+the details. Each driver is a set of generators that yield SPI transactions, so the same code runs from
+cocotb (`pioemu.arun`), the JTAG rig or an ESP32 (`pioemu.run`).
+
+| Protocol | Module | Roles (words) | Pins |
+|---|---|---|---|
+| UART, any frame format | `pioemu.uart_tx_program(fmt)`, `uart_rx_program(fmt)` | TX (10-11), RX (10) | as `UART_TX` / `UART_RX` |
+| JTAG | [`host/jtagpio.py`](../host/jtagpio.py) | controller (10), TAP target (52) | as SPI: `uo[0]` TDI, `uo[1]` TCK, `uo[2]` TMS, `ui[0]` TDO; the target is the mirror image |
+| SWD | [`host/swdpio.py`](../host/swdpio.py) | host (61), target (59) | SWDIO on `uio[7]` (open drain, needs a pull-up), SWCLK on `uo[1]` / `ui[1]` |
+| PS/2 | [`host/ps2pio.py`](../host/ps2pio.py) | device (28), host (32) | DATA on `uio[7]`, CLK on `uio[6]` (both open drain), or CLK on `uo[1]` / `ui[1]` |
+| Ethernet (Manchester) | [`host/ethpio.py`](../host/ethpio.py) | transmitter (25), receiver (32) | `uo[0]` / `ui[0]`, single-ended |
+
+- **UART formats.** 5-9 data bits, parity N/E/O/M/S, 1, 1.5 or 2 stop bits (`"7N2"`, `"9N1"`, `"8E1"`). The host
+  computes the parity (`uart_tx_bytes()`). The receiver also samples the first stop bit, so `uart_rx_decode()`
+  reports parity and framing errors. A character with more than 8 bits after the start bit takes two FIFO
+  bytes. Zero stop bits (as in "9N0") aren't supported: without a stop bit, the receiver can't find the next
+  start bit.
+- **JTAG.** The controller sends TMS and TDI for each TCK, two TCKs per FIFO byte, and returns every TDO sample.
+  `scan_ir()` and `scan_dr()` build the TMS sequences. The TAP target follows all 16 TAP states. Its IR
+  captures `0001`, its data register shifts out bytes queued in the TX FIFO, and it hands the host the bits of
+  every scan. It needs TCK at clk/20 or slower.
+- **SWD.** The host runs a whole transaction on the chip: request, turnaround, ACK, then the read or write data
+  phase only if the ACK is OK (WAIT and FAULT end it, as the protocol requires). Raw sequences cover line reset
+  and the JTAG-to-SWD switch. The target ACKs OK, answers reads from the TX FIFO and hands writes to the host.
+  It needs SWCLK at clk/20 or slower.
+- **PS/2.** Each transfer starts only once the driver has queued all of it and set IRQ flag 0, so a slow host
+  can't stall a frame halfway. The device sends frames when the host has queued bytes and the bus isn't inhibited. It clocks in
+  host commands and ACKs them. The host program receives frames and sends commands (inhibit, request to send,
+  ACK check). `Ps2` sets the clock divider for a 12.5 kHz PS/2 clock.
+- **Ethernet.** Preamble, SFD, frame and FCS in Manchester code, the line code of 10BASE-T. The transmitter
+  runs 2 + 3 cycles per bit half, which is 10 Mbit/s at 50 MHz, with the mid-bit transition 10 ns early. The
+  receiver needs 20 cycles per bit, so 2.5 Mbit/s at 50 MHz. It follows the sender's clock at every mid-bit
+  transition and checks the FCS with the CRC unit (`CRC_ETH32`).
+
+  **Real 10BASE-T traffic is out of reach.** At 10 Mbit/s the TX FIFO drains in 13 µs, much faster than the
+  SPI host interface can refill it. So the transmitter can only send frames that fit the FIFO, about 8 bytes
+  after the preamble, while a valid Ethernet frame is at least 64 bytes. Receiving needs 20 cycles per bit.
+  Full-size frames work at lower bit rates. A real link would also need link pulses, a differential driver
+  and the isolation transformer.
+
 ## How to test
 
 The design is checked in simulation with cocotb and with formal proofs:
@@ -528,7 +570,8 @@ The design is checked in simulation with cocotb and with formal proofs:
 ```sh
 cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
-make protocols   # the six protocol programs, low-speed USB and CAN: against software peers, and chip to chip
+make protocols   # the protocol programs, low-speed USB, CAN, UART formats, JTAG, SWD, PS/2 and Ethernet:
+                 # against software peers, and chip to chip
 make IMEM_LATCH=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
                  # the same with the latch instruction memory the chip is built with
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
@@ -551,6 +594,11 @@ make rig         # the DE1-SoC test rig top level, with the testbench playing th
 - `test/test_aux.py` tests the timer (pulse widths, prescaler, saturation), the random source (the LFSR
   sequence, independent of timing), jitter, and the matcher (positions, chaining, frames, IRQ, halt, dropped
   bytes). `test/test_usb.py` also runs a host with lossy ACKs against a device chip, twice from one seed.
+- `test/test_uart_formats.py`, `test/test_jtag.py`, `test/test_swd.py`, `test/test_ps2.py` and
+  `test/test_eth.py` test the programs in More protocols as programs. Each protocol runs against a software
+  peer in [`test/proto_models.py`](../test/proto_models.py) that checks the timing as well as the data: a JTAG
+  TAP, an SWD target with WAIT and FAULT, a PS/2 host and device, and a Manchester receiver and transmitter
+  with a 1% clock error. Each also runs chip to chip.
 - `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run
   against the gate-level netlist.
 

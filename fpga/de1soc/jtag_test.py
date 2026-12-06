@@ -23,7 +23,11 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "host"))
 import canpio as C  # noqa: E402
+import ethpio as E  # noqa: E402
+import jtagpio as J  # noqa: E402
 import pioemu as P  # noqa: E402
+import ps2pio as K  # noqa: E402
+import swdpio as S  # noqa: E402
 import usbls as U  # noqa: E402
 import usbpio as UP  # noqa: E402
 
@@ -526,10 +530,181 @@ def test_usb_and_can_together(rig):
     check(got_b == [(0x123, [1, 2, 3], False)], "B got %r" % got_b)
 
 
+def test_i2c_long_and_exact_bytes(rig):
+    """I2C writes of 8 bytes (72 bits: a whole number of RX bytes) and 14
+    bytes (more than the TX FIFO holds), back to back."""
+    rig.fresh(LINK_I2C)
+    rig.a.load(P.I2C_CONTROLLER)
+    rig.b.load(P.I2C_TARGET)
+    for writes in ([ADDR << 1] + list(range(1, 8)), [ADDR << 1] + [0xA5, 0x5A, 0x00, 0xFF] * 3 + [0x81]):
+        acks, _ = rig.a.i2c_transaction(writes)
+        check(acks == [True] * len(writes), "ACKs %r" % acks)
+        got = rig.b.stream(n_rx=len(writes))
+        check(got == writes, "target received %r" % got)
+        check(rig.a.status() & P.ST_RX_EMPTY, "stray bytes left in the controller's RX FIFO")
+
+
+UART_FORMATS = ["7N2", "9N1", "8E1", "7O1", "5N1.5", "9E2", "6M1", "8S2"]
+
+
+def test_uart_formats(rig):
+    """Chip A's transmitter to chip B's receiver for UART formats other than
+    8N1 (host/pioemu.py uart_*_program()): data, parity and stop bits."""
+    chars = [0x000, 0x1FF, 0x155, 0x0AA, 0x123, 0x081, 0x07E]
+    for fmt in UART_FORMATS:
+        rig.fresh(LINK_UART)
+        rig.a.load(P.uart_tx_program(fmt))
+        rig.b.load(P.uart_rx_program(fmt))
+        data = P.uart_format(fmt)[0]
+        sent = [c & ((1 << data) - 1) for c in chars]
+        # preloaded: a 9-bit character's second byte is pulled mid-character,
+        # long before this JTAG host could deliver it
+        rig.a.stream(rig.a.preload(P.uart_tx_bytes(sent, fmt)))
+        got = P.uart_rx_decode(rig.b.stream(n_rx=P.uart_rx_count(len(sent), fmt)), fmt)
+        check(got == [(c, True, True) for c in sent], "%s: B received %r" % (fmt, got))
+
+
+def test_jtag_two_chips(rig):
+    """JTAG (host/jtagpio.py): chip A's controller (TCK = clk/20) drives chip
+    B's TAP emulator on the SPI link: IDCODE, IR capture, a 16-bit DR both
+    ways, and a scan through Pause-DR."""
+    rig.fresh(LINK_SPI)
+    A = lambda gen: P.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: P.run(gen, rig.b.xfer)  # noqa: E731
+    tgt, ctl = J.Target(), J.Controller(div=2)
+    B(tgt.setup())
+    B(tgt.queue_dr([0x77, 0x04, 0xA0, 0x4B]))
+    A(ctl.setup())
+    A(ctl.reset())
+    check(A(ctl.scan_dr(0, 32)) == 0x4BA00477, "IDCODE")
+    check(A(ctl.scan_ir(0b1110, 4)) == 0b0001, "IR capture")
+    B(tgt.queue_dr([0x3C, 0x5A]))
+    got = A(ctl.scan_dr(0x9A55, 16))
+    check(got == 0x5A3C, "DR out 0x%04x" % got)
+    B(tgt.queue_dr([0xE1]))
+    tms = [1, 0, 0] + [0, 0, 0, 1] + [0, 0, 1, 0] + [0, 0, 0, 1] + [1, 0]
+    tdi = [0, 0, 0] + [1, 0, 1, 1] + [0, 0, 0, 0] + [0, 1, 1, 0] + [0, 0]
+    tdo = A(ctl.clocks(tms, tdi))
+    check(tdo[3:7] + tdo[11:15] == J.from_int(0xE1, 8), "Pause-DR scan out %r" % tdo)
+    scans = B(tgt.scans([32, 4, 16, 8]))
+    check(scans[1] == J.from_int(0b1110, 4) and scans[2] == J.from_int(0x9A55, 16)
+          and scans[3] == [1, 0, 1, 1, 0, 1, 1, 0], "target received %r" % scans)
+
+
+def test_swd_two_chips(rig):
+    """SWD (host/swdpio.py): chip A's host (SWCLK = clk/20) and chip B's
+    target on the I2C link: JTAG-to-SWD and line reset, a DP read, an AP
+    write and an AP read, each checked at both ends."""
+    rig.fresh(LINK_I2C)
+    A = lambda gen: P.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: P.run(gen, rig.b.xfer)  # noqa: E731
+    tgt, host = S.Target(), S.Host(div=2)
+    B(tgt.setup())
+    A(host.setup())
+    A(host.line_reset(jtag_to_swd=True))
+    B(tgt.queue_read(0x2BA01477))
+    res = A(host.read(0, 0x0))
+    check(res == (S.ACK_OK, 0x2BA01477, True), "IDCODE read %r" % (res,))
+    check(A(host.write(1, 0x4, 0xA5A5F00F)) == S.ACK_OK, "AP write not ACKed")
+    B(tgt.queue_read(0x0BADBEEF))
+    res = A(host.read(1, 0xC))
+    check(res == (S.ACK_OK, 0x0BADBEEF, True), "AP read %r" % (res,))
+    got = B(tgt.requests(3))
+    check(got == [(0, 1, 0x0, None, None), (1, 0, 0x4, 0xA5A5F00F, True), (1, 1, 0xC, None, None)],
+          "target saw %r" % got)
+    check(rig.probe()["sda"] == 1, "SWDIO released")
+
+
+def test_ps2_two_chips(rig):
+    """PS/2 (host/ps2pio.py) at a real 12.5 kHz clock: chip A as keyboard,
+    chip B as host, on the I2C link (DATA shared, CLK from A's uo[1]). Scan
+    codes to the host, then commands to the keyboard, each ACKed."""
+    sw = rig.probe()["sw"]
+    rig.fresh(LINK_I2C)
+    A = lambda gen: P.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: P.run(gen, rig.b.xfer)  # noqa: E731
+    kbd = K.Ps2(device=True, sm_hz=SM_HZ[sw], pad=False)
+    host = K.Ps2(device=False, sm_hz=SM_HZ[sw], pad=False)
+    A(kbd.setup())
+    B(host.setup())
+    A(kbd.send([0xAA, 0x1C, 0xF0, 0x1C]))
+    got = B(host.receive(4))
+    check(got == [(0xAA, True), (0x1C, True), (0xF0, True), (0x1C, True)],
+          "host got %r (if nothing: chip A reads its CLK on A_UI1, which needs its pull-up)" % got)
+    acks = B(host.send([0xFF, 0xED, 0x07]))
+    check(acks == [True] * 3, "keyboard ACKs %r" % acks)
+    got = A(kbd.receive(3))
+    check(got == [(0xFF, True), (0xED, True), (0x07, True)], "keyboard got %r" % got)
+
+
+def run_both(gen_a, xfer_a, gen_b, xfer_b):
+    """Run two drivers' generators turn about (one SPI transaction each), so
+    one host can feed chip A and drain chip B at the same time."""
+    gens = [[gen_a, xfer_a, None, False, None], [gen_b, xfer_b, None, False, None]]
+    for g in gens:
+        g[2] = next(g[0])
+    while not all(g[3] for g in gens):
+        for g in gens:
+            if g[3]:
+                continue
+            try:
+                g[2] = g[0].send(g[1](g[2]))
+            except StopIteration as e:
+                g[3], g[4] = True, e.value
+    return gens[0][4], gens[1][4]
+
+
+def test_eth_two_chips(rig):
+    """Manchester-coded Ethernet frames (host/ethpio.py), chip A to chip B on
+    the UART link. A short frame at clk/20 per bit (1.25 Mbit/s at 25 MHz),
+    queued whole since the TX FIFO empties long before this JTAG host could
+    refill it, the same with a bad FCS, then a full 64-byte frame slowed to
+    what this JTAG host can stream."""
+    sw = rig.probe()["sw"]
+    rig.fresh(LINK_UART)
+    A = lambda gen: P.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: P.run(gen, rig.b.xfer)  # noqa: E731
+    short = [0x81, 0x5A]  # with preamble, FCS, count and spare: 16 bytes, the whole TX FIFO
+    fcs = E.crc32(short)
+    short += [(fcs >> (8 * i)) & 0xFF for i in range(4)]
+    tx, rx = E.Tx(h1=5, h2=5, div=2), E.Rx(div=1)
+    A(tx.setup())
+    B(rx.setup())
+    A(tx.send(short))
+    got = B(rx.receive())
+    check(got == (short, True), "short frame: %r" % (got,))
+
+    bad = list(short)
+    bad[1] ^= 0x04
+    A(tx.send(bad))
+    got = B(rx.receive())
+    check(got == (bad, False), "bad FCS must be reported: %r" % (got,))
+
+    # Full frame: each TX byte costs about 4 JTAG transactions (status and
+    # write for A, interleaved with B's reads), so give each bit 1.5 of them.
+    t0 = time.monotonic()
+    for _ in range(10):
+        rig.a.status()
+    bit_s = 1.5 * (time.monotonic() - t0) / 10
+    slow = int(min(0x8000, max(1, SM_HZ[sw] * bit_s / 20)))
+    if 20 * slow / SM_HZ[sw] < bit_s:
+        return "SKIP (full frame: this JTAG host is too slow for SW[1:0] = %s)" % format(sw, "02b")
+    tx, rx = E.Tx(h1=5, h2=5, div=2 * slow), E.Rx(div=slow)
+    A(tx.setup())
+    B(rx.setup())
+    fr = E.frame([0xFF] * 6, [0x02, 0, 0x5E, 0x10, 0, 1], 0x0800, list(range(46)))
+    _, got = run_both(tx.send(fr), rig.a.xfer, rx.receive(polls=20000), rig.b.xfer)
+    check(got == (fr, True), "64-byte frame at %.1f ms per bit: %r" % (20e3 * slow / SM_HZ[sw], got))
+
+
 TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
          test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
          test_usb_enumeration, test_can_two_chips, test_can_arbitration,
-         test_usb_and_can_together]
+         test_usb_and_can_together, test_i2c_long_and_exact_bytes, test_uart_formats,
+         test_jtag_two_chips, test_swd_two_chips, test_ps2_two_chips, test_eth_two_chips]
+
+if len(sys.argv) > 1:  # run only the named tests
+    TESTS = [t for t in TESTS if any(name in t.__name__ for name in sys.argv[1:])]
 
 
 def main():

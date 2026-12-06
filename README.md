@@ -1,42 +1,223 @@
-![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
+# PAVE
 
-# Tiny Tapeout Verilog Project Template
+**Programmable Architecture for Validation and Emulation**
 
-- [Read the documentation for project](docs/info.md)
+*Emulate. Stress. Observe. Validate.*
 
-## What is Tiny Tapeout?
+[![RTL tests](../../workflows/test/badge.svg)](../../actions/workflows/test.yaml)
+[![GDS](../../workflows/gds/badge.svg)](../../actions/workflows/gds.yaml)
+[![Documentation](../../workflows/docs/badge.svg)](../../actions/workflows/docs.yaml)
+[![FPGA](../../workflows/fpga/badge.svg)](../../actions/workflows/fpga.yaml)
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+PAVE is an open-source, reprogrammable protocol-emulation ASIC and a platform for automated digital-interface validation. Four independent programmable I/O state machines execute timing-sensitive programs that drive and sample pins, emulate communication endpoints, and exercise hardware under controlled conditions.
 
-To learn more and get started, visit https://tinytapeout.com.
+Developed for the [Jane Street Protocol Emulator ASIC Competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) using [Tiny Tapeout](https://tinytapeout.com/), PAVE targets the IHP 130 nm process. Inspired by the RP2040 PIO architecture, it extends programmable I/O with configurable protocol primitives and mechanisms useful for verification and validation.
 
-## Set up your Verilog project
+> **Development status:** Pre-tapeout. The default branch contains the baseline design; the [improvements branch](../../tree/improvements) and [PR #3](../../pull/3) contain the next-generation SRAM-based architecture. Proposed validation features and experiments are marked separately below. No fabricated-silicon results or final physical sign-off are claimed.
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+## Why PAVE?
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+Conventional peripherals implement a fixed communication protocol in hardware. PAVE instead executes short, reloadable programs, allowing new protocol behavior to be introduced without modifying the RTL.
 
-## Enable GitHub actions to build the results page
+The goal is not simply to maximize the number of protocols supported, but to make the same hardware useful for three complementary applications:
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+| Application | Purpose |
+| --- | --- |
+| Protocol emulation | Generate and receive serial traffic; act as a controller, target, host or device. |
+| Interface validation | Exercise a device under test with repeatable traffic, timing variation and controlled fault scenarios. |
+| Hardware diagnostics | Observe interface behavior, detect unexpected events, and collect reproducible evidence of failures. |
 
-## Resources
+## Architecture
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
+```mermaid
+flowchart TD
+    H[External host] -->|SPI: programs, configuration, data| I[Host interface]
+    I --> B0
+    I --> B1
+    subgraph B0[PIO block 0]
+      M0[Shared instruction memory] --> S0[State machine 0]
+      M0 --> S1[State machine 1]
+    end
+    subgraph B1[PIO block 1]
+      M1[Shared instruction memory] --> S2[State machine 2]
+      M1 --> S3[State machine 3]
+    end
+    S0 <--> G[GPIO mapping and ownership]
+    S1 <--> G
+    S2 <--> G
+    S3 <--> G
+    B0 <-.-> E[Global events, barrier and byte channels]
+    B1 <-.-> E
+    G <-->|Digital protocol signals| D[External device or bus]
+```
 
-## What next?
+*Overview of the development architecture. The global event bus and inter-machine byte channels are additions in the improvements branch.*
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+Each state machine has a compact 16-bit instruction set, 8-bit scratch and shift registers, separate transmit and receive FIFOs, programmable delays and side-set, and control over digital pins. Protocol programs can use configurable CRCs, fractional bit timing and edge resynchronization, line coding and bit stuffing, transactional FIFOs, pattern matching and seeded random generation.
+
+| Feature | Baseline (`main`) | Development (`improvements`, PR #3) |
+| --- | --- | --- |
+| Execution engines | 4, in two blocks | 4, in two blocks |
+| Instruction width | 16 bits | 16 bits |
+| Instruction storage | 2 × 128 words (512 bytes total, latch-based ASIC memory) | 2 × 256 words (1 KiB total, dual-port IHP SRAM) |
+| Data FIFOs | 16-byte TX and RX per SM | 16-byte TX and RX per SM |
+| Host interface | SPI | SPI, per-SM EXEC handshake |
+| CRC datapath | Configurable CRC | Area-optimized serial CRC, configurable up to 32 bits |
+| Coordination | Block-local IRQs | Global event flags, synchronization barrier and four byte channels |
+| Arithmetic | Compact PIO operations | 8-bit ALU and conditional skip |
+| Pin control | Configurable GPIO ownership | Additional input mapping and side-set selection |
+
+See the [baseline datasheet](docs/info.md) and [development datasheet](../../blob/improvements/docs/info.md) for the exact ISA, register map, pinout, timing and program examples. The branch checked out determines which features are available.
+
+## Protocol examples
+
+Protocols are implemented using reloadable programs and host-side drivers, not separate fixed-function peripheral controllers.
+
+| Protocol | Example scope | Branch |
+| --- | --- | --- |
+| UART | Transmit and receive; configurable framing in development | Both |
+| SPI | Controller and target examples (mode 0 baseline) | Both |
+| I2C | Controller and target transaction examples | Both |
+| USB | Low-speed host and device examples | Both |
+| CAN | Standard-frame transmission/reception and arbitration examples | Both |
+| JTAG | Controller and TAP emulator | Development |
+| SWD | Host and target examples | Development |
+| PS/2 | Host and device examples | Development |
+| Ethernet | Manchester transmit/receive experiments and CRC handling | Development |
+
+These are implemented examples of varying completeness, not claims of certification or full protocol compliance. In particular, Ethernet work is digital Manchester signaling experimentation; full line-rate receive, standard frame buffering and physical 10BASE-T interoperability remain future work. USB and CAN examples cover selected operating modes. Refer to the datasheet and test sources for limits and supported transactions.
+
+## Validation-oriented use cases
+
+PAVE's four independent state machines and the development branch's global coordination primitives provide a foundation for autonomous experiments. A proposed validation configuration assigns distinct roles to the engines:
+
+```mermaid
+flowchart LR
+    subgraph P[PAVE: example validation configuration]
+      T[SM0: traffic generator]
+      F[SM1: controlled fault stimulus]
+      C[SM2: response checker]
+      M[SM3: timing monitor]
+      E[Events and byte channels]
+      T <--> E
+      F <--> E
+      C <--> E
+      M <--> E
+    end
+    T --> D[Device under test]
+    F -.-> D
+    D --> C
+    D --> M
+    C --> R[Host: results and evidence]
+    M --> R
+```
+
+This is a **proposed workload**, not an already demonstrated four-engine validation campaign. Signal ownership and electrical constraints must be respected; fault generation is performed through legal, explicitly configured test interfaces rather than conflicting output drivers.
+
+Planned demonstrations include seeded malformed frames, timing-tolerance characterization, transaction recovery, independent monitoring, and replay of minimized failing scenarios. Shared trace capture, larger data buffering and timeout instrumentation are candidates for future silicon revisions, subject to area and timing constraints.
+
+## Verification and hardware validation
+
+PAVE uses multiple complementary verification methods:
+
+- Cocotb RTL regressions for instructions, peripherals, host communication and feature interactions.
+- Two-instance protocol simulation and simulation of the DE1-SoC rig.
+- Reference-model checking, formal assertions, mutation testing and coverage analysis where supported by the selected revision.
+- FPGA validation through JTAG and an independent microcontroller endpoint.
+- Tiny Tapeout synthesis, physical design and gate-level tests.
+
+### Automated and agentic verification (planned)
+
+An external AI-assisted workflow is being developed to analyze specifications and RTL, propose targeted tests for coverage gaps and architectural corner cases, execute simulations and formal checks, and plan bounded physical validation experiments. Agents guide exploration and triage; independent scoreboards, assertions and measurements determine the outcome.
+
+The intended workflow is to reproduce and minimize discrepancies, convert confirmed findings into conventional regression tests, and evaluate the approach against constrained-random and coverage-guided baselines. Published evidence should be independently replayable without AI access. The external orchestration system is separate from the ASIC and is not a dependency of this repository.
+
+No defect-discovery rate, coverage improvement or AI speedup is claimed before experiments are completed.
+
+## FPGA test environment
+
+The [DE1-SoC test rig](fpga/de1soc/README.md) hosts two instances of the design on a Cyclone V FPGA. The instances can communicate through configurable internal links, while external pins allow an ESP32 microcontroller's native peripherals to serve as independent protocol peers.
+
+```mermaid
+flowchart LR
+    PC[Host workstation] -->|JTAG| FPGA[DE1-SoC: two PAVE instances]
+    PC -->|USB serial| MCU[ESP32 test peer]
+    MCU -->|SPI host control| FPGA
+    FPGA <-->|UART, SPI, I2C and other supported signals| MCU
+```
+
+The existing rig supports internal loopback and selected physical protocol tests. Planned automation will add bounded experiment execution, repeatable configuration, result collection and adaptive parameter sweeps. FPGA behavior is not equivalent to fabricated ASIC timing or electrical characterization.
+
+Follow the rig documentation for wiring, voltage, pull-ups, clock selection and supported board configurations before connecting hardware.
+
+## Getting started
+
+Clone the repository. To explore the latest development architecture, select the improvements branch explicitly:
+
+```sh
+git clone https://github.com/ryanalumkal/PAVE.git
+cd PAVE
+git checkout improvements
+```
+
+### RTL and protocol simulation
+
+Install Python 3.11+, Make and Icarus Verilog, then install the test dependencies and run the suites:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r test/requirements.txt
+cd test
+make
+make protocols
+make rig
+```
+
+Inspect the generated JUnit XML results and waveforms for failures; do not rely solely on a Make exit code. The development branch also provides SRAM-macro simulation and alternative datapath build options; see [test/Makefile](test/Makefile) for supported combinations.
+
+### FPGA build and testing
+
+From the repository root, on WSL with Quartus Prime Lite and Cyclone V device support installed on Windows:
+
+```sh
+fpga/de1soc/build_wsl.sh
+fpga/de1soc/build_wsl.sh jtag
+fpga/de1soc/build_wsl.sh program
+fpga/de1soc/jtag_test.py
+```
+
+See [FPGA setup and wiring](fpga/de1soc/README.md) for prerequisites, clock controls and the ESP32 test procedure.
+
+### ASIC physical design
+
+The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow; the target frequency is **not** a claim of all-corner timing closure.
+
+Before submission, the project must verify the required competition shuttle/PDK flow, SRAM macro integration, timing across relevant corners, DRC/LVS, Tiny Tapeout precheck and gate-level regressions. See [Actions](../../actions) and the branch-specific configuration for current evidence.
+
+## Repository guide
+
+| Path | Contents |
+| --- | --- |
+| [src/](src/) | Verilog RTL and physical design configuration |
+| [host/](host/) | Python assembler, host interface and protocol programs |
+| [test/](test/) | Cocotb regressions and simulation testbenches |
+| [fpga/](fpga/) | FPGA wrappers and physical test rig |
+| [docs/info.md](docs/info.md) | Detailed architecture, ISA, timing and protocol examples |
+| [info.yaml](info.yaml) | Tiny Tapeout project metadata and pinout |
+
+## Roadmap
+
+- [ ] Close timing and pass the competition-required physical design and precheck flow.
+- [ ] Strengthen independent reference models, coverage and formal verification of concurrent state-machine behavior.
+- [ ] Automate repeatable RTL and FPGA validation campaigns.
+- [ ] Demonstrate coordinated traffic generation, fault injection, monitoring and checking.
+- [ ] Evaluate external agent-assisted verification against non-AI baselines.
+- [ ] Investigate trace capture, timeout instrumentation and larger data buffering within the area and timing budget.
+- [ ] Document protocol scope, measured results, reproducible regressions, AI usage and known limitations in the competition write-up.
+
+## License and acknowledgements
+
+PAVE is licensed under the [Apache License 2.0](LICENSE). It builds on the Tiny Tapeout Verilog project infrastructure and is inspired by RP2040 programmable I/O.
+
+Developed by Ryan Neil Alumkal for the Jane Street Protocol Emulator ASIC Competition.

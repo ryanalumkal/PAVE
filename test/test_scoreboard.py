@@ -270,6 +270,17 @@ def random_instr(rng, n):
 def random_program(rng, depth):
     n = rng.randint(2, depth)
     body = [random_instr(rng, n) for _ in range(n - 1)]
+    if n >= 5 and rng.random() < 0.4:
+        # snippets for goals random code rarely reaches
+        f = rng.randrange(4)
+        snippet = rng.choice([
+            # IRQ SET f; WAIT 1 IRQ f (it releases); MOV X, ?status f (each flag's status)
+            [encode(OP_IRQ, 0, f, 0), encode(OP_WAIT, 0b100 | 2, f, 0), encode_mov(1, f, 3, 0)],
+            # MOV Y, X; JMP X!=Y (not taken)
+            [encode_mov(2, 1, 0, 0), encode(OP_JMP, 5, rng.randrange(n), 0)],
+        ])
+        i = rng.randrange(n - len(snippet))
+        body[i:i + len(snippet)] = snippet
     return body + [encode(OP_JMP, 0, rng.randrange(n))]
 
 
@@ -279,7 +290,7 @@ async def test_random_programs(dut):
     await start_clock(dut)
     rng = random.Random(cocotb.RANDOM_SEED)
     depth = imem_depth(dut)
-    n_programs = int(os.environ.get("PIO_RANDOM_PROGRAMS", 150))
+    n_programs = int(os.environ.get("PIO_RANDOM_PROGRAMS", 300))
     coverage = Counter()
 
     for i in range(n_programs):

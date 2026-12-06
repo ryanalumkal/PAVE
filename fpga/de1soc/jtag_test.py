@@ -22,6 +22,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "host"))
+import canpio as C  # noqa: E402
 import pioemu as P  # noqa: E402
 import usbls as U  # noqa: E402
 import usbpio as UP  # noqa: E402
@@ -420,9 +421,71 @@ def test_usb_enumeration(rig):
     check(res == (UP.RES_OK, U.handshake(U.PID_NAK)), "new address: %r" % (res,))
 
 
+CAN_STUFFY = [0x00, 0xFF, 0x0F, 0xF0, 0x83, 0xE0, 0x7C, 0x1F]
+
+
+def test_can_two_chips(rig):
+    """CAN as state machine programs (host/canpio.py) on the shared SDA line
+    (open drain on uio[7]): A to B and back, with an 8-byte frame full of stuff
+    bits and a remote frame. 500 kbit/s, or 10 kbit/s below 12.5 MHz."""
+    sw = rig.probe()["sw"]
+    rate = 500_000 if sw >= 2 else 10_000
+    rig.fresh()
+    A = lambda gen: UP.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: UP.run(gen, rig.b.xfer)  # noqa: E731
+    ca, cb = C.Can(SM_HZ[sw], rate), C.Can(SM_HZ[sw], rate)
+    A(ca.setup())
+    B(cb.setup())
+    time.sleep(0.05)
+    for tx, rx, ctx, crx, ident, data, rtr in (
+            (A, B, ca, cb, 0x123, [1, 2, 3, 4], False),
+            (B, A, cb, ca, 0x7FF, CAN_STUFFY, False),
+            (A, B, ca, cb, 0x555, [], True)):
+        check(tx(ctx.send(ident, data, rtr)) is True, "0x%03X not ACKed" % ident)
+        got = rx(crx.received())
+        check(got == [(ident, data, rtr)], "0x%03X received as %r" % (ident, got))
+        check(tx(ctx.received()) == [], "own frame kept")
+
+
+def test_can_arbitration(rig):
+    """At 10 bit/s, slow enough for JTAG (a queue() takes about 0.3 s): A
+    queues 0x245 while B's first frame is on the bus, and B queues 0x244 in the
+    1.1 s idle gap after it, so both start together. B wins bit by bit; A backs
+    off and follows."""
+    sw = rig.probe()["sw"]
+    rig.fresh()
+    A = lambda gen: UP.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: UP.run(gen, rig.b.xfer)  # noqa: E731
+    ca, cb = C.Can(SM_HZ[sw], 10), C.Can(SM_HZ[sw], 10)
+    A(ca.setup())
+    B(cb.setup())
+    time.sleep(1.5)                                  # 11 bits: the bus is free
+    check(B(cb.queue(0x400, [])), "queue B")
+    time.sleep(0.5)
+    check(A(ca.queue(0x245, [0xA])), "queue A")
+    while B(cb.result()) is None:
+        pass
+    check(B(cb.queue(0x244, [0xB])), "queue B again")  # within the idle gap
+    order, res = [], {}
+    t0 = time.monotonic()
+    while len(order) < 2:
+        check(time.monotonic() - t0 < 40, "frames never went out: %r" % order)
+        for name, run, drv in (("A", A, ca), ("B", B, cb)):
+            if name not in res:
+                r = run(drv.result())
+                if r is not None:
+                    res[name] = r
+                    order.append(name)
+    check(res == {"A": True, "B": True}, "ACKs: %r" % res)
+    check(order == ["B", "A"], "finished in order %r: 0x244 must win" % order)
+    got_a, got_b = A(ca.received()), B(cb.received())
+    check(got_a == [(0x400, [], False), (0x244, [0xB], False)], "A got %r" % got_a)
+    check(got_b == [(0x245, [0xA], False)], "B got %r (A must lose to 0x244)" % got_b)
+
+
 TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
          test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
-         test_usb_enumeration]
+         test_usb_enumeration, test_can_two_chips, test_can_arbitration]
 
 
 def main():

@@ -111,6 +111,8 @@ fpga/de1soc/jtag_test.py
 | `test_i2c_loopback` | Chip A `I2C_CONTROLLER` → chip B `I2C_TARGET`, two transactions with no re-arming (link 1) |
 | `test_jmp_pin_upper_imem` | A program in words 20-24 (`WRITE_IMEM 0x5a`) follows chip B's pin 0 with `JMP PIN0` |
 | `test_usb_enumeration` | Chip A, as USB host, runs GET_DESCRIPTOR and SET_ADDRESS on chip B, as USB device, over the internal USB bus. Skipped unless `SW[1:0]` is `10` or `11` |
+| `test_can_two_chips` | CAN programs ([canpio.py](../../host/canpio.py)) on both chips over the shared SDA line: frames each way, with stuff bits and a remote frame, ACKed by the other chip. 500 kbit/s (10 kbit/s below 12.5 MHz) |
+| `test_can_arbitration` | Both chips start a frame at once (10 bit/s, so the JTAG host can line them up): the lower ID wins arbitration and the other chip retries after it |
 
 The script runs `quartus_stp` as a Tcl shell. A full run takes about 7 seconds at any `SW[1:0]` setting.
 The script also connects the USB bus itself (source bit 8), so `SW[2]` can stay off.

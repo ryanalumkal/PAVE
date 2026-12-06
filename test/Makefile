@@ -46,7 +46,7 @@ ifeq ($(TB),tb_pair)
 SIM_BUILD := $(SIM_BUILD)_pair
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v
 COCOTB_RESULTS_FILE = results_pair.xml
-COCOTB_TEST_MODULES = test_protocols,test_usb
+COCOTB_TEST_MODULES = test_protocols,test_usb,test_can
 else ifeq ($(TB),tb_de1soc)
 SIM_BUILD := $(SIM_BUILD)_de1soc
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v $(PWD)/../fpga/de1soc/de1soc_top.v

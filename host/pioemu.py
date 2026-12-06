@@ -12,7 +12,11 @@ Contents:
   - Framing: spi_frame(), i2c_frame(), i2c_decode()
 
 Every program runs at a bit rate of clk/10 (one SCL / SCK / UART bit = 10 clock
-cycles) and fits the 16-word instruction memory.
+cycles) and fits the 32-word instruction memory.
+
+Output pins reset high (0xFF), the idle level of every line here except SPI SCK.
+Inputs pass through a 2-flop synchronizer, so a program sees them 2 cycles late;
+the timing below allows for that, including chip-to-chip round trips.
 
 Pin numbers in the programs are state machine pins. Pin 0 can be an open-drain
 line on uio[7] (PINDIRS[0] = 1); pin 1 is the side-set pin (uo_out[1]).
@@ -36,6 +40,41 @@ CMD_WRITE_IMEM = 0x10
 CMD_WRITE_TX = 0x20
 CMD_READ_RX = 0x30
 CMD_CTRL = 0x40
+CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
+CMD_CLKDIV = 0x60  # then {hi, lo}: one instruction every {hi, lo} + 1 clocks
+CMD_AUX = 0x70     # | 0 seed {hi, lo}, 1 RAND mask, 2 jitter mask, 3 timer prescaler,
+                   #   4 matcher setup, 5 readback only, 8-11 matcher rule 0-3; data
+                   #   bytes return {tripped rules, hit rules} (see cmd_rule())
+CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
+CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
+CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
+                   #   (one setup per block, shared by its two state machines; no reset)
+CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
+CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
+CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
+CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
+                   #   a following byte returns the IRQ flags {block 1, block 0}
+CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
+                   #   (one EXEC register for all four: a pending EXEC runs the latest one)
+
+# Four state machines in two blocks (SM0-SM1 block 0, SM2-SM3 block 1; each
+# block has its own 128-word instruction memory and four IRQ flags). SELECT
+# picks which ones the per-state-machine commands (WRITE_IMEM, WRITE_TX,
+# READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG, EXEC) go to; STATUS and
+# READ_RX read the lowest-numbered selected one.
+SM0, SM1, SM2, SM3 = 1, 2, 4, 8
+SM_BOTH = SM0 | SM1          # block 0
+SM_BLOCK1 = SM2 | SM3
+SM_ALL = 15
+
+
+def block_sms(block):
+    """(first, second, both) SELECT masks of a block's state machines."""
+    return (SM0, SM1, SM_BOTH) if block == 0 else (SM2, SM3, SM_BLOCK1)
+
+# Pad modes (PINCFG): state machine pin k (0-3) can use pad uio[7-k]
+PAD_OFF, PAD_PP, PAD_OD, PAD_IN = range(4)  # status output / push-pull / open drain / input
+PINCFG_RESET = PAD_OD  # pin 0 open drain (I2C SDA on uio[7]), pins 1-3 off
 
 CTRL_RUN = 1 << 0
 CTRL_STEP = 1 << 1
@@ -53,7 +92,7 @@ ST_RX_UDF = 1 << 1
 ST_MARKER = 1 << 0
 STATUS_AFTER_RESET = ST_TX_EMPTY | ST_RX_EMPTY | ST_MARKER  # 0x29
 
-FIFO_DEPTH = 4
+FIFO_DEPTH = 16
 
 
 def cmd_status():
@@ -64,11 +103,169 @@ def cmd_ctrl(bits):
     return [CMD_CTRL | (bits & 0xF)]
 
 
+def cmd_select(mask):
+    """Send later per-state-machine commands to the state machines in mask
+    (SM0 | SM1 | SM2 | SM3; sticky; SM0 after reset)."""
+    return [CMD_SELECT | (mask & 15)]
+
+
+def cmd_smcfg(base=0, bank=None, txn=False):
+    """Pin base (state machine pin i is physical pin (i + base) mod 8), home
+    IMEM bank (0-3; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
+    writes it and a CTRL reset starts there) and FIFO transactions (SET FIFO)
+    of the selected state machine(s)."""
+    assert bank in (0, 1, 2, 3), "give the bank: SMCFG sets every field"
+    return [CMD_SMCFG, (base & 7) | (bank << 3) | (int(bool(txn)) << 5)]
+
+
+def cmd_irq_flags(mask=1):
+    """SELECT mask (send the one in use to keep it) plus one byte: reply[1] is
+    the IRQ flags, block 0 in bits 3:0 and block 1 in bits 7:4."""
+    return [CMD_SELECT | (mask & 15), 0x00]
+
+
+def cmd_exec(instr):
+    """The selected state machines run instr once, next, even while halted; the
+    PC doesn't advance (a jump still jumps)."""
+    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF]
+
+
+def cmd_owner(sm1_pins=0, block1_pins=None):
+    """Which state machine drives each physical pin: pin k is driven by SM
+    {block1_pins[k], sm1_pins[k]} (so with block1_pins clear, sm1_pins picks
+    SM1 over SM0). See owner_masks() to build both from a pin -> SM map."""
+    if block1_pins is None:
+        return [CMD_OWNER, sm1_pins & 0xFF]
+    return [CMD_OWNER, sm1_pins & 0xFF, block1_pins & 0xFF]
+
+
+def owner_masks(pin_sm):
+    """{physical pin: state machine 0-3} -> cmd_owner() arguments."""
+    lo = sum(1 << k for k, sm in pin_sm.items() if sm & 1)
+    hi = sum(1 << k for k, sm in pin_sm.items() if sm & 2)
+    return lo, hi
+
+
 def cmd_write_imem(addr, words):
-    payload = [CMD_WRITE_IMEM | (addr & 0xF)]
+    """WRITE_IMEM from addr (0-31) in the bank of each selected state machine;
+    the address wraps at 32."""
+    addr &= IMEM_DEPTH - 1
+    payload = [(CMD_WRITE_IMEM_HI if addr >= 16 else CMD_WRITE_IMEM) | (addr & 0xF)]
     for word in words:
         payload += [(word >> 8) & 0xFF, word & 0xFF]
     return payload
+
+
+def cmd_clkdiv(divisor):
+    """Run the state machine at clk / divisor (1-65536); 1 is full speed."""
+    assert 1 <= divisor <= 0x10000
+    n = divisor - 1
+    return [CMD_CLKDIV, (n >> 8) & 0xFF, n & 0xFF]
+
+
+def divisor_for(clk_hz, tick_hz):
+    """Integer divisor that brings clk_hz closest to tick_hz, and the tick rate it gives."""
+    d = max(1, min(0x10000, round(clk_hz / tick_hz)))
+    return d, clk_hz / d
+
+
+def cmd_pincfg(pin0=PAD_OD, pin1=PAD_OFF, pin2=PAD_OFF, pin3=PAD_OFF):
+    return [CMD_PINCFG, pin0 | (pin1 << 2) | (pin2 << 4) | (pin3 << 6)]
+
+
+def bitdiv_for(cycles_per_bit):
+    """BITCLK period (quarter state machine cycles) for a bit length in cycles."""
+    q = round(4 * cycles_per_bit)
+    assert 4 <= q <= 0xFFFF, "bit clock period out of range"
+    return q
+
+
+def cmd_bitclk(cycles_per_bit, resync_pin=None):
+    """Bit clock for WAIT BIT: one strobe per bit, re-aligned on every transition
+    of resync_pin (a state machine pin 0-7) if given."""
+    q = bitdiv_for(cycles_per_bit)
+    arg = 0 if resync_pin is None else 0x8 | (resync_pin & 7)
+    return [CMD_BITCLK | arg, q >> 8, q & 0xFF]
+
+
+# CRC presets: (width, polynomial, start value, check value). The check value is
+# what the CRC register holds after a whole frame, CRC included, has gone through
+# in wire order; MOV ..., CRC_OK compares against it.
+CRC_USB5 = (5, 0x05, 0x1F, 0x0C)
+CRC_USB16 = (16, 0x8005, 0xFFFF, 0x800D)
+CRC_CAN15 = (15, 0x4599, 0x0000, 0x0000)
+CRC_ETH32 = (32, 0x04C11DB7, 0xFFFFFFFF, 0xC704DD7B)
+CRC_SMBUS8 = (8, 0x07, 0x00, 0x00)
+
+
+def cmd_crc(width, poly, init, check, setup_b=False):
+    """Host transactions that set up the CRC unit (send each one separately).
+    Values are shifted up so the CRC's top bit is bit 31. setup_b: the second
+    setup (at most 16 bits wide), which SET CRC with CRC_SETUP_B restarts into."""
+    assert not setup_b or width <= 16, "setup B is at most 16 bits wide"
+    shift = 32 - width
+    out = []
+    for arg, value in enumerate((poly, init, check)):
+        arg |= 4 if setup_b else 0
+        v = (value << shift) & 0xFFFFFFFF
+        out.append([CMD_CRC | arg, v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF])
+    return out
+
+
+def cmd_linecfg(pin=0, diff=False, nrzi=False, idle=0, stuff=0, stuff_ones=True):
+    """Line coder setup: coded pin (and its complement on pin + 1 if diff), NRZI
+    (a 0 is a transition), the idle line level, and bit stuffing after `stuff`
+    bits (0 = off): runs of 1s (USB, HDLC) or, with stuff_ones=False, runs of
+    either value (CAN)."""
+    lo = (pin & 7) | (diff << 3) | (nrzi << 4) | ((idle & 1) << 5) | ((stuff > 0) << 6)
+    hi = (stuff & 7) | (stuff_ones << 3)
+    return [CMD_LINECFG, lo, hi]
+
+
+def cmd_seed(seed):
+    """Seed the random source (16 bits; 0 counts as 1). It steps once per state
+    machine cycle, so the same seed and program give the same run."""
+    return [CMD_AUX, (seed >> 8) & 0xFF, seed & 0xFF]
+
+
+def cmd_rand_mask(mask):
+    """IN RAND reads the random byte ANDed with mask: with k bits set it is 0
+    with probability 2^-k (IN RAND / MOV X, ISR / JMP !X branches that often)."""
+    return [CMD_AUX | 1, mask & 0xFF]
+
+
+def cmd_jitter(mask):
+    """Each instruction's delay grows by (random & mask) cycles, mask 0-7 (0: off)."""
+    return [CMD_AUX | 2, mask & 7]
+
+
+def cmd_timer(prescale=0):
+    """IN TIMER counts state machine cycles divided by 2^prescale (0-7), up to 255."""
+    return [CMD_AUX | 3, prescale & 7]
+
+
+def cmd_matcher(irq=None, halt=False):
+    """What a tripped rule does: set IRQ flag irq (0-3) and/or halt the state
+    machine. Also clears the tripped-rule flags (cmd_match_read())."""
+    v = (0 if irq is None else 4 | (irq & 3)) | (8 if halt else 0)
+    return [CMD_AUX | 4, v]
+
+
+MATCH_ANY = 15  # rule position: any byte of the frame
+
+
+def cmd_rule(r, value, mask=0xFF, pos=MATCH_ANY, chain=False, trip=False, enable=True):
+    """Matcher rule r (0-3): hit a pushed byte equal to value in the mask bits, at
+    position pos of the frame (MOV FRAME starts one; MATCH_ANY: any position,
+    and positions stop counting at 15). chain: only after rule r-1 hit an
+    earlier byte of the frame. trip: a hit trips the matcher (cmd_matcher())."""
+    cfg = (pos & 15) | (chain << 4) | (trip << 5) | (enable << 7)
+    return [CMD_AUX | 8 | (r & 3), value & 0xFF, mask & 0xFF, cfg]
+
+
+def cmd_match_read():
+    """Reply[1] is {rules tripped since cmd_matcher(), rules hit this frame}."""
+    return [CMD_AUX | 5, 0x00]  # 0x75 writes nothing: just the readback
 
 
 def cmd_write_tx(data):
@@ -101,13 +298,25 @@ def encode(op, sel=0, low=0, field=0):
     return ((op & 7) << 13) | ((field & 0x1F) << 8) | ((sel & 7) << 5) | (low & 0x1F)
 
 
-IMEM_DEPTH = 16
+IMEM_DEPTH = 32
 BIT_CYCLES = 10  # clk cycles per protocol bit
 
 # Field values
 PINS, X, Y, NULL, PINDIRS, PC, ISR, OSR = 0, 1, 2, 3, 4, 5, 6, 7  # SET/OUT/IN/MOV operands
-ALWAYS, NOT_X, X_DEC, NOT_Y, Y_DEC, X_NE_Y = 0, 1, 2, 3, 4, 5      # JMP conditions
+ALWAYS, NOT_X, X_DEC, NOT_Y, Y_DEC, X_NE_Y, PIN0, PIN1 = range(8)  # JMP conditions
+# PIN0 / PIN1: jump if state machine pin 0 / pin 1 is high
 MOV_NONE, MOV_INVERT, MOV_BITREV = 0, 1, 2
+SET_CRC = 3              # SET destination 3: CRC control (CRC_* bits below)
+SET_LINE = 5             # SET destination 5: line coder control (LINE_* bits below)
+LINE_RX, LINE_TX, LINE_RESTART = 1, 2, 4
+CRC_RESTART, CRC_OUT, CRC_IN, CRC_NEXT_BYTE, CRC_SETUP_B = 1, 2, 4, 8, 16
+SET_FIFO = 6             # SET destination 6: FIFO transactions (FIFO_* bits below)
+FIFO_RX_COMMIT, FIFO_RX_DISCARD, FIFO_TX_COMMIT, FIFO_TX_REWIND, FIFO_TX_FLUSH = 1, 2, 4, 8, 16
+MOV_STATUS = 3           # MOV op 3: a status bit (STATUS_* sources below)
+STATUS_IRQ0, STATUS_TX_EMPTY, STATUS_RX_FULL, STATUS_OSR_EMPTY, STATUS_ISR_EQ_OSR = 0, 4, 5, 6, 7
+MOV_CRC_OK, MOV_CRC = 4, 5  # MOV sources: 1 if the CRC matches the check value; its top byte
+TIMER, RAND = 4, 5       # IN sources: cycles since the last IN TIMER (and restart); random byte
+FRAME = 3                # MOV destination 3: the matcher starts a new frame (source unused)
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +326,38 @@ MOV_NONE, MOV_INVERT, MOV_BITREV = 0, 1, 2
 
 def jmp(addr, cond=ALWAYS, delay=0, side=None):
     return encode(OP_JMP, cond, addr, ds(delay, side))
+
+
+WAIT_GPIO, WAIT_BIT, WAIT_IRQ = 0, 1, 2  # WAIT sources
+IRQ_FLAGS = 4  # shared by both state machines
+
+
+def irq(flag, clear=False, delay=0, side=None):
+    """IRQ SET / IRQ CLEAR flag (0-3)."""
+    return encode(OP_IRQ, (1 << 1) if clear else 0, flag & 3, ds(delay, side))
+
+
+def call(addr, delay=0, side=None):
+    """CALL addr (in this bank): one-level subroutine call; RET returns."""
+    return encode(OP_IRQ, 0b100, addr, ds(delay, side))
+
+
+def ret(delay=0, side=None):
+    """RET: jump back to the instruction after the last CALL (bank included)."""
+    return encode(OP_IRQ, 0b110, 0, ds(delay, side))
+
+
+def wait_irq(pol, flag, delay=0, side=None):
+    """WAIT 1 IRQ flag: stall until the flag is set, then clear it.
+    WAIT 0 IRQ flag: stall until it is clear."""
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, flag & 3, ds(delay, side))
+
+
+def wait_bit(realign=False, delay=0, side=None):
+    """WAIT 1 BIT: stall until the next bit clock strobe (the middle of a bit).
+    realign (WAIT 0 BIT): restart the bit clock so it strobes half a bit from
+    now, dropping any held strobe; never stalls."""
+    return encode(OP_WAIT, ((0 if realign else 1) << 2) | WAIT_BIT, 0, ds(delay, side))
 
 
 def wait(pol, pin, delay=0, side=None):
@@ -149,10 +390,96 @@ def set_(dest, value, delay=0, side=None):
     return encode(OP_SET, dest, value, ds(delay, side))
 
 
+def set_osr(value, side=None):
+    """SET OSR, imm8 (OSR full): the delay field carries the top 3 bits, so no delay."""
+    field = (value >> 5) & 7
+    if side is not None:
+        field |= 0x10 | ((side & 1) << 3)
+    return encode(OP_SET, 7, value & 0x1F, field)
+
+
+def status(dest, src, delay=0, side=None):
+    """MOV dest, STATUS src: 1 if the condition holds, else 0 (IRQ flag src for 0-3)."""
+    return encode(OP_MOV, dest, (MOV_STATUS << 3) | (src & 7), ds(delay, side))
+
+
 def padded(program):
     """Fill the rest of IMEM with JMP-to-self so stale words can never run."""
     assert len(program) <= IMEM_DEPTH, f"program is {len(program)} words, IMEM holds {IMEM_DEPTH}"
     return program + [jmp(i) for i in range(len(program), IMEM_DEPTH)]
+
+
+IMEM_BANKS = 4  # 128 words: four banks of 32
+
+
+def far_code(bank, pc):
+    """SET X value for a far jump with MOV PC, ::X to word pc (0, 8, 16 or 24) of bank."""
+    assert pc % 8 == 0, "MOV PC, ::X reaches words 0, 8, 16 and 24 of a bank"
+    addr = (bank << 5) | pc  # bits 6:3 come from X bits 1:4
+    return sum(((addr >> (6 - i)) & 1) << (i + 1) for i in range(4))
+
+
+class Asm:
+    """A program that spans banks. Words are placed with org(bank, pc); labels
+    are names; JMP / CALL targets must be in the same bank (the hardware's
+    5-bit address), and far(label) jumps anywhere (word 0, 8, 16 or 24)."""
+
+    def __init__(self):
+        self.items = {}   # address (bank * 32 + pc) -> int or callable(asm) -> int
+        self.labels = {}
+        self.here = 0
+        self.bank = 0
+
+    def org(self, bank, pc=0):
+        self.bank, self.here = bank, bank * IMEM_DEPTH + pc
+
+    def label(self, name):
+        assert name not in self.labels, name
+        self.labels[name] = self.here
+
+    def put(self, item):
+        assert self.here // IMEM_DEPTH == self.bank, "code runs off the end of bank %d" % self.bank
+        assert self.here not in self.items, "word %d used twice" % self.here
+        self.items[self.here] = item
+        self.here += 1
+
+    def local(self, name, at):
+        if isinstance(name, int):  # a word number in this bank
+            return name
+        addr = self.labels[name]
+        assert addr // IMEM_DEPTH == at // IMEM_DEPTH, \
+            "%s is in bank %d, not %d: use far()" % (name, addr // IMEM_DEPTH, at // IMEM_DEPTH)
+        return addr % IMEM_DEPTH
+
+    # instructions with label targets
+    def jmp(self, target, cond=ALWAYS, **kw):
+        here = self.here
+        self.put(lambda a: jmp(a.local(target, here), cond, **kw))
+
+    def call(self, target, **kw):
+        here = self.here
+        self.put(lambda a: call(a.local(target, here), **kw))
+
+    def far(self, target):
+        """SET X, ...; MOV PC, ::X: a jump to any bank (X is overwritten)."""
+        self.put(lambda a: set_(X, far_code(a.labels[target] // IMEM_DEPTH, a.labels[target] % IMEM_DEPTH)))
+        self.put(mov(PC, X, MOV_BITREV))
+
+    def __call__(self, *words):
+        for w in words:
+            self.put(w)
+
+    def assemble(self):
+        """{bank: [32 words]} for the banks used; unused words are JMP-to-self."""
+        out = {}
+        for addr, item in self.items.items():
+            bank = addr // IMEM_DEPTH
+            words = out.setdefault(bank, [jmp(i) for i in range(IMEM_DEPTH)])
+            words[addr % IMEM_DEPTH] = item(self) if callable(item) else item
+        return out
+
+    def used(self):
+        return {b: sum(1 for a in self.items if a // IMEM_DEPTH == b) for b in range(IMEM_BANKS)}
 
 
 # ---------------------------------------------------------------------------
@@ -174,10 +501,11 @@ UART_TX = [
 # Host: read received bytes from the RX FIFO (dropped if it is full).
 # Samples each bit in its middle: 15 cycles after the start bit's falling edge,
 # then every 10 cycles. Waits for the stop bit (line high) before re-arming.
+# WAIT sees the edge 3 cycles after it happens (2-flop synchronizer + 1).
 UART_RX = [
     wait(0, 0),                 # 0: start bit
     set_(X, 7, delay=7),        # 1
-    mov(ISR, NULL, delay=4),    # 2: middle of data bit 0 is 14 cycles after WAIT completes
+    mov(ISR, NULL, delay=2),    # 2: middle of data bit 0 is 12 cycles after WAIT completes
     in_(PINS, 1, delay=7),      # 3: sample (IN shifts left, so the byte arrives reversed)
     jmp(3, X_DEC, delay=1),     # 4: 10 cycles per bit
     mov(ISR, ISR, MOV_BITREV),  # 5: LSB first -> normal bit order
@@ -198,7 +526,7 @@ SPI_CONTROLLER = [
     set_(PINS, 0b100),          # 0: CS_N high, SCK low, MOSI low
     pull(),                     # 1: byte count - 1
     out(Y, 8),                  # 2
-    set_(PINS, 0b000),          # 3: CS_N low
+    set_(PINS, 0b000, delay=5),  # 3: CS_N low; first SCK rise 14 cycles later
     pull(),                     # 4: next byte
     mov(OSR, OSR, MOV_BITREV),  # 5: OUT shifts LSB first, so reverse for MSB first
     set_(X, 7),                 # 6
@@ -213,20 +541,25 @@ SPI_CONTROLLER = [
 
 # Host: preload the TX FIFO with the bytes to answer with (0x00 once it runs
 # dry); bytes received on MOSI go to the RX FIFO. A frame must be whole bytes.
-# Needs ~8 clk after the last SCK fall of a byte before the next byte's first
-# rise (SPI_CONTROLLER leaves 10).
+# MISO moves to the next bit right after MOSI is sampled, 6 cycles after the
+# SCK rise (1 cycle after the fall at clk/10). Between bytes it needs the next
+# byte's first rise at least 13 cycles after the last one, ~8 clk after the
+# last fall (SPI_CONTROLLER leaves 10), and the first rise of a frame at least
+# 10 cycles after CS_N falls (SPI_CONTROLLER leaves 14).
 SPI_TARGET = [
     wait(0, 2),                 # 0: first CS_N fall
     pull(blk=0),                # 1: next reply byte (OSR stays 0 if the FIFO is empty)
     mov(OSR, OSR, MOV_BITREV),  # 2: MSB first
     set_(X, 7),                 # 3
-    out(PINS, 1),               # 4: MISO = bit (before the rising edge)
-    wait(1, 1),                 # 5: SCK high
-    in_(PINS, 1),               # 6: sample MOSI
-    wait(0, 1),                 # 7: SCK low
-    jmp(4, X_DEC),              # 8
-    push(blk=0),                # 9
+    out(PINS, 1),               # 4: MISO = first bit, before its rising edge
+    wait(0, 1),                 # 5: SCK low
+    wait(1, 1),                 # 6: SCK high
+    in_(PINS, 1),               # 7: sample MOSI
+    jmp(11, X_DEC),             # 8: more bits in this byte
+    push(blk=0),                # 9: byte done
     jmp(1),                     # 10
+    out(PINS, 1),               # 11: MISO = next bit
+    jmp(5),                     # 12
 ]
 
 
@@ -236,48 +569,72 @@ SPI_TARGET = [
 
 # Host: write i2c_frame(...) to the TX FIFO. The program sends START, clocks out
 # the packed bitstream (data bits and the ACK slots), then sends STOP. Every
-# bit it samples on SDA (at each SCL rise) goes to the RX FIFO, so the host gets
-# the target's ACKs and any read data back; decode with i2c_decode().
+# bit it samples on SDA goes to the RX FIFO, so the host gets the target's ACKs
+# and any read data back; decode with i2c_decode().
+#
+# SDA is sampled 4 cycles after the SCL rise, at the end of SCL high, so a
+# target that drives its ACK a few cycles after SCL falls (another chip, seen
+# through both synchronizers) is still read correctly. Pins reset high, so the
+# bus starts idle: SCL high, SDA released.
 I2C_CONTROLLER = [
-    set_(PINS, 1, side=1),          # 0: SDA released, SCL high (idle)
-    set_(PINDIRS, 1),               # 1: SDA is open drain on uio[7]
-    pull(),                         # 2: bit count - 1
-    out(Y, 8),                      # 3
-    set_(PINS, 0, delay=3, side=1),  # 4: START: SDA falls while SCL is high
-    pull(ife=1, side=0),            # 5: SCL low; refill OSR every 8 bits
-    out(PINS, 1, delay=3),          # 6: SDA = bit while SCL is low
-    in_(PINS, 1, delay=2, side=1),  # 7: SCL rises, sample SDA
-    push(iff=1),                    # 8: every 8 sampled bits -> RX FIFO
-    jmp(5, Y_DEC),                  # 9: 10 cycles per bit
-    set_(PINS, 0, delay=3, side=0),  # 10: STOP: SCL low, SDA low,
+    set_(PINDIRS, 1),               # 0: SDA is open drain on uio[7]
+    pull(),                         # 1: bit count - 1
+    out(Y, 8),                      # 2
+    set_(PINS, 0, delay=3, side=1),  # 3: START: SDA falls while SCL is high
+    jmp(5, side=0),                 # 4: SCL falls
+    pull(ife=1),                    # 5: refill OSR every 8 bits (SCL low)
+    out(PINS, 1, delay=2),          # 6: SDA = bit while SCL is low
+    push(iff=1, delay=3, side=1),   # 7: SCL rises; every 8 sampled bits -> RX FIFO
+    in_(PINS, 1),                   # 8: sample SDA at the end of SCL high
+    jmp(5, Y_DEC, side=0),          # 9: SCL falls; 10 cycles per bit
+    set_(PINS, 0, delay=3),         # 10: STOP: SDA low while SCL is low,
     set_(PINS, 0, delay=3, side=1),  # 11:   SCL high,
     set_(PINS, 1, delay=3, side=1),  # 12:   SDA rises while SCL is high
-    push(),                         # 13: flush the leftover sampled bits (bus is idle)
-    jmp(2),                         # 14
+    push(),                         # 13: flush the last sampled bits (bus is idle)
+    jmp(1),                         # 14
 ]
 
 # Receive-only target that ACKs every byte (including the address) and pushes
-# each received byte, address first, into the RX FIFO. It does not detect STOP,
-# so its host re-arms it between transactions with CTRL_REARM.
+# each received byte, address first, into the RX FIFO. While SCL is high on
+# bits 1-7 of a byte it watches SDA, so it follows the bus on its own:
+#   - STOP (SDA rises while SCL is high): back to idle, waiting for a START
+#   - repeated START (SDA falls while SCL is high): starts a new address byte
+# STOP and START are normally sent after an ACK, i.e. during bit 1 of the next
+# byte, which is watched. Bit 8 isn't watched: the ACK has to be on SDA before
+# the next SCL rise, which leaves no time for polling (a controller that aborts
+# a byte with a STOP on its 8th bit confuses the target until the next START).
+# Started mid-transaction, it waits for the next START. SDA must change at
+# least 1 clk after SCL falls (I2C_CONTROLLER waits 2).
 I2C_TARGET = [
-    set_(PINS, 1),              # 0: SDA released
-    set_(PINDIRS, 1),           # 1: SDA open drain on uio[7]; reads see the line
-    wait(0, 0),                 # 2: START: SDA falls (SCL is high)
-    wait(0, 1),                 # 3: SCL low
-    set_(Y, 7),                 # 4
-    wait(1, 1),                 # 5: SCL high
-    in_(PINS, 1),               # 6: sample SDA
-    wait(0, 1),                 # 7: SCL low
-    jmp(5, Y_DEC),              # 8
-    set_(PINS, 0),              # 9: ACK: pull SDA low
-    wait(1, 1),                 # 10
-    wait(0, 1),                 # 11
-    set_(PINS, 1),              # 12: release SDA
-    push(blk=0),                # 13
-    jmp(4),                     # 14
+    set_(PINDIRS, 1),           # 0: SDA open drain on uio[7] (pins reset high: released)
+    wait(1, 0),                 # 1: IDLE: SDA high,
+    wait(0, 0),                 # 2:   then falls
+    jmp(5, PIN1),               # 3:   while SCL is high: START
+    jmp(1),                     # 4
+    wait(0, 1),                 # 5: START: SCL low
+    set_(Y, 7),                 # 6: next byte: 8 bits
+    wait(1, 1),                 # 7: bit: SCL high
+    jmp(20, NOT_Y),             # 8: 8th bit?
+    jmp(15, PIN0),              # 9: SDA high?
+    in_(NULL, 1),               # 10: received 0
+    jmp(13, PIN1),              # 11: SCL still high: watch SDA
+    jmp(7, Y_DEC),              # 12: SCL low: next bit
+    jmp(1, PIN0),               # 13: SDA rose while SCL high: STOP
+    jmp(11),                    # 14
+    in_(PINS, 1),               # 15: received 1
+    jmp(18, PIN1),              # 16: SCL still high: watch SDA
+    jmp(7, Y_DEC),              # 17: SCL low: next bit
+    jmp(16, PIN0),              # 18: SDA still high: keep watching
+    jmp(5),                     # 19: SDA fell while SCL high: repeated START
+    in_(PINS, 1),               # 20: 8th bit
+    wait(0, 1),                 # 21: SCL low
+    set_(PINS, 0),              # 22: ACK (pull SDA low)
+    wait(1, 1),                 # 23: ACK clock high
+    wait(0, 1),                 # 24:   and low
+    set_(PINS, 1),              # 25: release SDA
+    push(blk=0),                # 26: byte -> RX FIFO
+    jmp(6),                     # 27
 ]
-
-CTRL_REARM = 0b0101  # CTRL arg: reset the state machine and run
 
 
 # ---------------------------------------------------------------------------
@@ -305,14 +662,15 @@ def i2c_bits(writes=(), reads=0):
 
 def i2c_frame(writes=(), reads=0):
     """TX FIFO bytes for one I2C_CONTROLLER transaction, and how many RX FIFO
-    bytes it returns. The bitstream is packed LSB first (OUT shifts right)."""
+    bytes it returns (one per 8 sampled bits, rounded up). The bitstream is
+    packed LSB first (OUT shifts right)."""
     bits = i2c_bits(writes, reads)
     assert 1 <= len(bits) <= 256, "a transaction is at most 28 bytes"
     packed = []
     for i in range(0, len(bits), 8):
         chunk = bits[i : i + 8]
         packed.append(sum(b << n for n, b in enumerate(chunk)))
-    return [len(bits) - 1] + packed, len(bits) // 8 + 1
+    return [len(bits) - 1] + packed, (len(bits) + 7) // 8
 
 
 def i2c_decode(rx_bytes, n_writes, n_reads=0):
@@ -322,12 +680,14 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
     ACKed written byte i; read_bytes are the bytes read from the target.
     """
     nbits = 9 * (n_writes + n_reads)
-    full, rest = divmod(nbits, 8)
-    assert len(rx_bytes) == full + 1, f"expected {full + 1} RX bytes, got {len(rx_bytes)}"
+    n_bytes = (nbits + 7) // 8
+    assert len(rx_bytes) == n_bytes, f"expected {n_bytes} RX bytes, got {len(rx_bytes)}"
+    full = n_bytes - 1
+    rest = nbits - 8 * full  # 1-8 bits in the last byte
     bits = []
     for byte in rx_bytes[:full]:  # IN shifts left: first sampled bit is bit 7
         bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
-    last = rx_bytes[full]  # partial: `rest` bits in the low bits
+    last = rx_bytes[full]  # `rest` bits in the low bits
     bits += [(last >> i) & 1 for i in range(rest - 1, -1, -1)]
 
     frames = [bits[9 * i : 9 * i + 9] for i in range(n_writes + n_reads)]
@@ -336,6 +696,28 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
     return acks, reads
 
 
+# ---------------------------------------------------------------------------
+# Bit clock programs: the bit rate is set by BITCLK, not by instruction timing,
+# so any rate (fractions of a cycle included) runs with the same program
+# ---------------------------------------------------------------------------
+
+# 8N1 receiver on ui[0]. Configure with cmd_bitclk(cycles_per_bit, resync_pin=0):
+# the bit clock re-aligns on every edge, so the sender's clock may be several
+# percent off.
+UART_RX_BITCLK = [
+    wait(0, 0),                 # 0: start bit edge
+    wait_bit(realign=True),     # 1: next strobe: the middle of the start bit
+    wait_bit(),                 # 2
+    set_(X, 7),                 # 3
+    wait_bit(),                 # 4: middle of a data bit
+    in_(PINS, 1),               # 5: (IN shifts left, so the byte arrives reversed)
+    jmp(4, X_DEC),              # 6
+    mov(ISR, ISR, MOV_BITREV),  # 7: LSB first -> normal bit order
+    push(blk=0),                # 8
+    wait_bit(),                 # 9: middle of the stop bit
+    jmp(0),                     # 10
+]
+
 PROGRAMS = {
     "uart_tx": UART_TX,
     "uart_rx": UART_RX,
@@ -343,6 +725,7 @@ PROGRAMS = {
     "spi_target": SPI_TARGET,
     "i2c_controller": I2C_CONTROLLER,
     "i2c_target": I2C_TARGET,
+    "uart_rx_bitclk": UART_RX_BITCLK,
 }
 
 for _name, _program in PROGRAMS.items():

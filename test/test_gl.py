@@ -14,7 +14,7 @@ UIO_OE_HOST = 0b0111_0100
 
 @cocotb.test()
 async def test_reset_pins(dut):
-    """After reset the SM is halted: outputs low, host pins in their fixed directions."""
+    """After reset the SM is halted: outputs high, host pins in their fixed directions."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
     dut.ena.value = 1
     dut.ui_in.value = 0
@@ -24,7 +24,7 @@ async def test_reset_pins(dut):
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 5)
 
-    assert dut.uo_out.value == 0
+    assert dut.uo_out.value == 0xFF  # pins reset high
     assert dut.uio_oe.value == UIO_OE_HOST
     # running, rx_not_empty, tx_full all low; miso tied low
     assert dut.uio_out.value == 0
@@ -32,5 +32,5 @@ async def test_reset_pins(dut):
     # Toggling the state machine inputs must not change anything while halted
     dut.ui_in.value = 0xFF
     await ClockCycles(dut.clk, 5)
-    assert dut.uo_out.value == 0
+    assert dut.uo_out.value == 0xFF  # pins reset high
     assert dut.uio_out.value == 0

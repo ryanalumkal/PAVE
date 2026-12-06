@@ -10,9 +10,15 @@ PROJECT_SOURCES = project.v
 
 ifneq ($(GATES),yes)
 
-# RTL simulation:
+# RTL simulation. IMEM_LATCH=1 builds the instruction memory from latches,
+# as the ASIC does (the port-level tests only: test and test_scoreboard reach
+# into the flip-flop memory).
 SIM_BUILD				= sim_build/rtl
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
+ifeq ($(IMEM_LATCH),1)
+SIM_BUILD				= sim_build/rtl_latch
+COMPILE_ARGS    += -DIMEM_LATCH
+endif
 
 else
 
@@ -46,7 +52,7 @@ ifeq ($(TB),tb_pair)
 SIM_BUILD := $(SIM_BUILD)_pair
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v
 COCOTB_RESULTS_FILE = results_pair.xml
-COCOTB_TEST_MODULES = test_protocols
+COCOTB_TEST_MODULES = test_protocols,test_usb,test_can,test_multi
 else ifeq ($(TB),tb_de1soc)
 SIM_BUILD := $(SIM_BUILD)_de1soc
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v $(PWD)/../fpga/de1soc/de1soc_top.v
@@ -57,9 +63,9 @@ else
 # test and test_scoreboard poke internal signals, so gate level runs only the
 # port-level tests in test_gl and test_spi.
 ifneq ($(GATES),yes)
-COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi
+COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
 else
-COCOTB_TEST_MODULES = test_gl,test_spi
+COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
 endif
 endif
 

@@ -8,7 +8,7 @@
      3 SPI (b.ui[2:0] <- a.uo[2:0], a.ui[0] <- b.uo[0])
 
    SDA has a pull-up and is low if either chip or sda_pull (a software model)
-   pulls it low.
+   pulls it low. usb_* is the low-speed USB bus (test_usb.py).
 */
 module tb_pair ();
 
@@ -27,6 +27,12 @@ module tb_pair ();
   reg  [3:0] a_spi;
   reg  [3:0] b_spi;
   reg        sda_pull;
+  reg  [1:0] usb_on;      // chip A / B on the USB bus
+  reg        usb_ext_oe;  // software USB model
+  reg        usb_ext_dp;
+  reg        usb_ext_dm;
+  reg        usb_ext_pu;
+  wire       usb_dp, usb_dm;
 
   wire [7:0] a_uo_out, a_uio_out, a_uio_oe;
   wire [7:0] b_uo_out, b_uio_out, b_uio_oe;
@@ -44,6 +50,13 @@ module tb_pair ();
       .a_spi    (a_spi),
       .b_spi    (b_spi),
       .sda_in   (sda),
+      .usb_on   (usb_on),
+      .usb_ext_oe(usb_ext_oe),
+      .usb_ext_dp(usb_ext_dp),
+      .usb_ext_dm(usb_ext_dm),
+      .usb_ext_pu(usb_ext_pu),
+      .usb_dp   (usb_dp),
+      .usb_dm   (usb_dm),
       .a_uo_out (a_uo_out),
       .a_uio_out(a_uio_out),
       .a_uio_oe (a_uio_oe),

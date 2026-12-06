@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
 # SPDX-License-Identifier: Apache-2.0
-"""MicroPython (ESP32) driver for the protocol emulator's SPI host interface.
+"""MicroPython (ESP32 / ESP32-S3) driver for the protocol emulator's SPI host interface.
 
 Needs pioemu.py (host/pioemu.py) on the board. The interface is SPI mode 0,
 MSB first, and the chip samples SCK with its own clock, so the SPI clock must
@@ -11,8 +11,8 @@ be at most clk/8. With the DE1-SoC rig at 1 MHz (SW[1:0] = 00) use 100 kHz.
     import pioemu as P
 
     spi = SPI(2, baudrate=100_000, polarity=0, phase=0,
-              sck=Pin(18), mosi=Pin(23), miso=Pin(19))
-    chip = PioHost(spi, Pin(22))
+              sck=Pin(12), mosi=Pin(11), miso=Pin(13))
+    chip = PioHost(spi, Pin(10))
     print(hex(chip.status()))          # 0x29 after reset
     chip.load(P.UART_TX)
     chip.write_tx(b"hi")
@@ -59,6 +59,10 @@ class PioHost:
     def write_imem(self, addr, words):
         return self.xfer(P.cmd_write_imem(addr, words))[0]
 
+    def clkdiv(self, divisor):
+        """Run the state machine at clk / divisor (1 = full speed)."""
+        return self.xfer(P.cmd_clkdiv(divisor))[0]
+
     def write_tx(self, data):
         """Push bytes into the TX FIFO (a byte sent while it is full is dropped)."""
         return self.xfer(P.cmd_write_tx(data))[0]
@@ -75,7 +79,7 @@ class PioHost:
         self.status()  # clear the sticky flags
 
     def load(self, program):
-        """Write a program (padded to 16 words) and run it from address 0."""
+        """Write a program (padded to 32 words) and run it from address 0."""
         self.write_imem(0, P.padded(program))
         self.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
 
@@ -99,7 +103,7 @@ class PioHost:
         return rx
 
     def preload(self, frame):
-        """Halt, fill the TX FIFO with up to 4 bytes of a frame, resume, then
+        """Halt, fill the TX FIFO with up to FIFO_DEPTH bytes of a frame, resume, then
         send at most one more, so the program never waits on the host mid-frame
         (exact clk/10 timing). Returns the rest of the frame to stream()."""
         self.ctrl(0)

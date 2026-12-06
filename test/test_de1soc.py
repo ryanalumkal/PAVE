@@ -137,3 +137,30 @@ async def test_rig_i2c_target_from_header(dut):
     )
     assert acks == [True, True], "ACKs reach the pad through the open-drain driver"
     assert await stream(a, n_rx=2) == writes
+
+
+@cocotb.test()
+async def test_rig_usb_enumeration(dut):
+    """SW[2]: chip A as USB host and chip B as USB device (host/usbpio.py) on the
+    rig's internal USB bus: SETUP, IN with a reply, and the status stage."""
+    import usbls as U
+    import usbpio as UP
+    from spi_host import spi_transfer
+
+    a, b = await setup(dut, sw=0b111)
+    host = lambda gen: UP.arun(gen, lambda t: spi_transfer(a, t))  # noqa: E731
+    dev = lambda gen: UP.arun(gen, lambda t: spi_transfer(b, t))   # noqa: E731
+    h, d = UP.Host(25_000_000), UP.Device(25_000_000)
+    await dev(d.setup())
+    await host(h.setup())
+    await Timer(1, unit="ms")  # the JTAG rig is slow: the bus idles between commands
+    get_desc = U.setup_packet(0x80, U.GET_DESCRIPTOR, U.DESC_DEVICE << 8, 0, 8)
+    res = await host(h.transaction(U.token(U.PID_SETUP, 0, 0), U.data(U.PID_DATA0, get_desc)))
+    assert res == (UP.RES_OK, U.handshake(U.PID_ACK)), res
+    rec = await dev(d.received())
+    assert rec[0] == U.PID_SETUP and U.check(rec[2]) == (U.PID_DATA0, get_desc), rec
+    await dev(d.accept())
+    desc = [0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08]
+    await dev(d.arm(U.data(U.PID_DATA1, desc)))
+    res, reply = await host(h.transaction(U.token(U.PID_IN, 0, 0)))
+    assert res == UP.RES_OK and U.check(reply) == (U.PID_DATA1, desc), (res, reply)

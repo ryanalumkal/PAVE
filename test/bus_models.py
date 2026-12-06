@@ -253,9 +253,12 @@ class I2cTargetModel:
             prev_scl, prev_sda = scl, sda
 
 
-async def i2c_controller_transaction(clk, set_scl, pull_sda, get_sda, writes):
+async def i2c_controller_transaction(clk, set_scl, pull_sda, get_sda, writes, stop=True):
     """Bit-banged I2C write: START, bytes (sampling each ACK), STOP.
-    SCL 5 cycles low / 5 high. Returns the ACK flags."""
+    SCL 5 cycles low / 5 high. Returns the ACK flags.
+
+    With stop=False the bus is left with SCL low and SDA released, so the next
+    call's START is a repeated START."""
 
     async def cycles(n):
         for _ in range(n):
@@ -285,6 +288,10 @@ async def i2c_controller_transaction(clk, set_scl, pull_sda, get_sda, writes):
         await cycles(2)
         set_scl(0)
     await cycles(1)
+    if not stop:
+        pull_sda(False)
+        await cycles(BIT // 2 - 1)
+        return acks
     pull_sda(True)
     await cycles(BIT // 2 - 1)
     set_scl(1)

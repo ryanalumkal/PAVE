@@ -26,12 +26,13 @@
    header 11 = 5 V, 12 = GND, 29 = 3.3 V, 30 = GND
 
    SW[1:0]  state machine clock: 00 1 MHz, 01 5 MHz, 10 12.5 MHz, 11 25 MHz
+   SW[2]    connect both chips to a USB bus inside the FPGA (USB needs SW[1:0] = 11)
    KEY[0]   reset (both chips; also reset at power-up and on a clock change)
    LEDR[7:0] chip A uo_out, LEDR[8] chip A running, LEDR[9] chip B running
 
-   Header inputs into the chips (A_UI*, SDA) pass through 2-flop synchronizers
-   on the state machine clock, so they arrive 2 cycles late. The on-chip links
-   between A and B are direct, like two chips wired together.
+   Header inputs (A_UI*, SDA) go straight to the chips: each chip has its own
+   2-flop synchronizers on ui_in and uio_in[7], as on the ASIC. The on-chip
+   links between A and B are direct, like two chips wired together.
 */
 module de1soc_top (
     input  wire        CLOCK_50,
@@ -63,13 +64,46 @@ module de1soc_top (
     end
   end
 
-  // ---- Reset: power-up, KEY[0], or a change of clock rate -----------------
+  // ---- JTAG host (In-System Sources and Probes) ------------------------------
+  // fpga/de1soc/jtag_test.py drives the SPI host pins, the link select and a
+  // reset from the PC over the USB-Blaster, and reads the chips' pins back, so
+  // the chip-to-chip tests run with nothing on the header. jtag_en is off at
+  // power-up, so the header (ESP32) is the host until the script takes over.
+  //   sources: [0] SCK [1] MOSI [2] CS_A_N [3] CS_B_N [5:4] link [6] jtag_en [7] reset
+  //            [8] USB bus (as SW[2])
+  //   probes:  [7:0] A uo_out [15:8] B uo_out [16] MISO [17] SDA line
+  //            [20:18] A uio_out[6:4] [23:21] B uio_out[6:4] [25:24] SW[1:0] [26] rst_n
+  wire [8:0]  jtag_src;
+  wire [31:0] jtag_probe;
+`ifdef ALTERA_RESERVED_QIS
+  altsource_probe #(
+      .sld_auto_instance_index("YES"),
+      .sld_instance_index     (0),
+      .instance_id            ("HOST"),
+      .probe_width            (32),
+      .source_width           (9),
+      .source_initial_value   ("00C"),  // both CS_N high, JTAG host off
+      .enable_metastability   ("YES")
+  ) jtag_host (
+      .probe     (jtag_probe),
+      .source    (jtag_src),
+      .source_clk(sm_clk),
+      .source_ena(1'b1)
+  );
+`else
+  assign jtag_src = 9'h00C;  // simulation: the header is the host
+`endif
+  wire jtag_en  = jtag_src[6];
+  wire jtag_rst = jtag_src[7];
+  wire usb_bus  = SW[2] || (jtag_en && jtag_src[8]);
+
+  // ---- Reset: power-up, KEY[0], JTAG, or a change of clock rate -------------
   reg [1:0] sw_q = 2'b00;
   reg [7:0] por  = 8'd0;  // counts sm_clk cycles held in reset
   reg [1:0] rst_sync = 2'b00;
   always @(posedge sm_clk) begin
     sw_q <= SW[1:0];
-    if (!KEY[0] || sw_q != SW[1:0])
+    if (!KEY[0] || jtag_rst || sw_q != SW[1:0])
       por <= 8'd0;
     else if (!por[7])
       por <= por + 8'd1;
@@ -78,17 +112,11 @@ module de1soc_top (
   wire rst_n = rst_sync[1];
 
   // ---- Header pins ----------------------------------------------------------
-  wire host_sck   = GPIO_0[0];
-  wire host_mosi  = GPIO_0[1];
-  wire host_cs_a  = GPIO_0[3];
-  wire host_cs_b  = GPIO_0[4];
-  wire [1:0] link = GPIO_0[6:5];
-
-  reg [3:0] ui_sync1, ui_sync2;  // {SDA, A_UI2, A_UI1, A_UI0}
-  always @(posedge sm_clk) begin
-    ui_sync1 <= {GPIO_0[13], GPIO_0[9:7]};
-    ui_sync2 <= ui_sync1;
-  end
+  wire host_sck   = jtag_en ? jtag_src[0]   : GPIO_0[0];
+  wire host_mosi  = jtag_en ? jtag_src[1]   : GPIO_0[1];
+  wire host_cs_a  = jtag_en ? jtag_src[2]   : GPIO_0[3];
+  wire host_cs_b  = jtag_en ? jtag_src[3]   : GPIO_0[4];
+  wire [1:0] link = jtag_en ? jtag_src[5:4] : GPIO_0[6:5];
 
   wire [7:0] a_uo_out, a_uio_out, a_uio_oe;
   wire [7:0] b_uo_out, b_uio_out, b_uio_oe;
@@ -100,11 +128,22 @@ module de1soc_top (
       .clk      (sm_clk),
       .rst_n    (rst_n),
       .link     (link),
-      .a_ui_ext ({5'b00000, ui_sync2[2:0]}),
+      .a_ui_ext ({5'b00000, GPIO_0[9:7]}),
       .b_ui_ext (8'h00),
       .a_spi    ({host_sck, 1'b0, host_mosi, host_cs_a}),
       .b_spi    ({host_sck, 1'b0, host_mosi, host_cs_b}),
-      .sda_in   (!sda_low && ui_sync2[3]),  // our own drive is seen at once
+      // SDA: the pad, or our own drive at once. Under the JTAG host nothing is on
+      // the header, and the FPGA's weak pull-up is too slow to raise the pad
+      // within a bit, so the line is resolved inside the FPGA instead.
+      .sda_in   (!sda_low && (jtag_en || GPIO_0[13])),
+      // SW[2] (or the JTAG host): both chips on a USB bus inside the FPGA
+      .usb_on   ({2{usb_bus}}),
+      .usb_ext_oe(1'b0),
+      .usb_ext_dp(1'b0),
+      .usb_ext_dm(1'b0),
+      .usb_ext_pu(1'b0),
+      .usb_dp   (),
+      .usb_dm   (),
       .a_uo_out (a_uo_out),
       .a_uio_out(a_uio_out),
       .a_uio_oe (a_uio_oe),
@@ -131,7 +170,10 @@ module de1soc_top (
   assign LEDR[8]   = a_uio_out[6];
   assign LEDR[9]   = b_uio_out[6];
 
-  wire _unused = &{KEY[3:1], SW[9:2], a_uio_oe, b_uio_oe[6:0], b_uo_out, a_uio_out[7:3],
-                   a_uio_out[1:0], b_uio_out[7], b_uio_out[5:3], b_uio_out[1:0], 1'b0};
+  assign jtag_probe = {5'b0, rst_n, SW[1:0], b_uio_out[6:4], a_uio_out[6:4],
+                       !sda_low && (jtag_en || GPIO_0[13]), GPIO_0[2], b_uo_out, a_uo_out};
+
+  wire _unused = &{KEY[3:1], SW[9:3], a_uio_oe, b_uio_oe[6:0], a_uio_out[7],
+                   a_uio_out[1:0], b_uio_out[7], b_uio_out[1:0], jtag_probe, 1'b0};
 
 endmodule

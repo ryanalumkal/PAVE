@@ -5,8 +5,9 @@
 
 `default_nettype none
 
-// Two PIO-style state machines (pio_sm) sharing a 64-word instruction memory,
-// the pins, four IRQ flags and one SPI host interface.
+// Two PIO blocks (pio_block), each two PIO-style state machines (pio_sm) with a
+// 128-word instruction memory and four IRQ flags, sharing the pins and one SPI
+// host interface. State machines 0-1 are block 0, 2-3 block 1.
 module tt_um_ryanalumkal (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
@@ -18,16 +19,11 @@ module tt_um_ryanalumkal (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // 128-word instruction memory: four banks of 32. Each state machine starts in
-  // its home bank (SMCFG; SM0 bank 0 and SM1 bank 1 by default) and can far
-  // jump into any other (MOV PC / OUT PC), so a program can be up to 128 words,
-  // or two state
-  // machines can run different programs or share one.
-  reg [15:0] instruction_memory [0:127];
-
   // Host side, all from spi_host_if
-  wire  [1:0] host_sel;      // SELECT: the state machines host commands go to
-  wire        rsel = (host_sel == 2'b10);  // the one STATUS / READ_RX read: SM1 only if SM0 isn't selected
+  wire  [3:0] host_sel;      // SELECT: the state machines host commands go to
+  // the one STATUS / READ_RX read: the lowest-numbered selected state machine
+  wire  [1:0] rsel = host_sel[0] ? 2'd0 : host_sel[1] ? 2'd1 : host_sel[2] ? 2'd2 :
+                     host_sel[3] ? 2'd3 : 2'd0;
   wire        host_cmd, host_data, host_pair;
   wire  [3:0] host_op, host_arg;
   wire  [4:0] host_idx;
@@ -38,75 +34,27 @@ module tt_um_ryanalumkal (
   wire        host_tx_wr_en, host_rx_rd_en;
   wire  [7:0] host_tx_wdata;
   wire  [7:0] pincfg;
-  wire  [7:0] owner;         // OWNER: physical pin k is driven by SM1 when owner[k] is set
+  // OWNER: physical pin k is driven by state machine {owner_hi[k], owner_lo[k]}
+  wire  [7:0] owner_lo, owner_hi;
 
-  // Per state machine
-  wire  [4:0] pc0, pc1;
-  wire  [1:0] bank0, bank1;  // the bank each state machine runs now
-  wire  [1:0] home0, home1;  // SMCFG banks: WRITE_IMEM targets
-  wire  [2:0] base0, base1;  // pin base: SM pin i is physical pin (i + base) mod 8
-  wire  [7:0] out0, out1, oe0, oe1;
-  wire  [3:0] irq_set0, irq_set1, irq_clr0, irq_clr1;
-  wire        running0, running1;
-  wire        tx_full0, tx_full1, tx_empty0, tx_empty1, tx_drained0, tx_drained1;
-  wire        rx_full0, rx_full1, rx_empty0, rx_empty1;
-  wire  [7:0] rx_rdata0, rx_rdata1;
-
-  // IMEM write port: no reset, so a program survives rst_n. Writes are allowed
-  // while running (like RP2040 PIO). WRITE_IMEM writes the bank of every
-  // selected state machine.
-  wire  [3:0] imem_bank_we;
-  wire  [4:0] imem_addr;
-  wire [15:0] imem_wdata;
-`ifdef FORMAL
-  // Formal: the solver may write any word to any address on any cycle. That is
-  // a superset of what the SPI host can do, so properties must hold for ANY
-  // program, including one rewritten while running.
-  (* anyseq *) reg  [3:0] f_imem_bank_we;
-  (* anyseq *) reg  [4:0] f_imem_addr;
-  (* anyseq *) reg [15:0] f_imem_wdata;
-  assign imem_bank_we = f_imem_bank_we;
-  assign imem_addr    = f_imem_addr;
-  assign imem_wdata   = f_imem_wdata;
-`else
-  assign imem_bank_we = {4{host_imem_we}} &
-                        (({4{host_sel[0]}} & (4'd1 << home0)) | ({4{host_sel[1]}} & (4'd1 << home1)));
-  assign imem_addr    = host_imem_addr;
-  assign imem_wdata   = host_imem_wdata;
-`endif
-
-  always @(posedge clk) begin
-    if (imem_bank_we[0]) instruction_memory[{2'd0, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[1]) instruction_memory[{2'd1, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[2]) instruction_memory[{2'd2, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[3]) instruction_memory[{2'd3, imem_addr}] <= imem_wdata;
-  end
-
-  wire [15:0] instr0 = instruction_memory[{bank0, pc0}];
-  wire [15:0] instr1 = instruction_memory[{bank1, pc1}];
-
-  // Pin mapping. Each state machine has 8 pins, rotated by its pin base onto
-  // the 8 physical pins, so a program written for pins 0-1 runs on pins 4-5
-  // with base 4. OWNER picks which state machine drives each physical pin;
-  // both read every pin.
-  function [7:0] rotl(input [7:0] v, input [2:0] b);  // SM pin i -> physical (i + b)
-    reg [15:0] t;
-    begin
-      t    = {v, v} << b;
-      rotl = t[15:8];
-    end
-  endfunction
-  function [7:0] rotr(input [7:0] v, input [2:0] b);  // physical (i + b) -> SM pin i
-    reg [15:0] t;
-    begin
-      t    = {v, v} >> b;
-      rotr = t[7:0];
-    end
-  endfunction
+  // Per state machine (index = state machine number)
+  wire  [7:0] out0, out1, out2, out3, oe0, oe1, oe2, oe3;  // physical pins (rotated)
+  wire  [3:0] running, tx_full, tx_drained, rx_full, rx_empty;
+  wire  [7:0] rx_rdata0, rx_rdata1, rx_rdata2, rx_rdata3;
+  wire  [3:0] irq_b0, irq_b1;
 
   // Physical pins: uo_out, and the pads of pins 0-3
-  wire [7:0] pins_out = (owner & rotl(out1, base1)) | (~owner & rotl(out0, base0));
-  wire [7:0] pins_oe  = (owner & rotl(oe1, base1))  | (~owner & rotl(oe0, base0));
+  wire [7:0] pins_out, pins_oe;
+  genvar gk;
+  generate
+    for (gk = 0; gk < 8; gk = gk + 1) begin : pin
+      wire [1:0] o = {owner_hi[gk], owner_lo[gk]};
+      assign pins_out[gk] = (o == 2'd0) ? out0[gk] : (o == 2'd1) ? out1[gk] :
+                            (o == 2'd2) ? out2[gk] : out3[gk];
+      assign pins_oe[gk]  = (o == 2'd0) ? oe0[gk]  : (o == 2'd1) ? oe1[gk]  :
+                            (o == 2'd2) ? oe2[gk]  : oe3[gk];
+    end
+  endgenerate
 
   // Bidirectional pads: physical pins 0-3 can also appear on uio[7:4]
   // (pin 0 = uio[7], pin 1 = uio[6], pin 2 = uio[5], pin 3 = uio[4]).
@@ -153,42 +101,35 @@ module tt_um_ryanalumkal (
     end
   end
 
-  // Physical input pins (WAIT, IN PINS, MOV PINS), then each state machine's view
+  // Physical input pins (WAIT, IN PINS, MOV PINS); each state machine sees them
+  // rotated by its pin base
   wire [7:0] sm_in = {ui_sync[7:4],
                       (pad_read & pad_sync) | (~pad_read & ui_sync[3:0])};
 
-  // IRQ flags, shared by both state machines: IRQ sets or clears one, WAIT IRQ
-  // waits for one. A set wins over a clear in the same cycle.
-  reg [3:0] irq;
-  always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) irq <= 4'd0;
-    else        irq <= (irq & ~(irq_clr0 | irq_clr1)) | irq_set0 | irq_set1;
-  end
-
-  pio_sm #(.BANK_RESET(2'd0)) sm0 (
-    .clk(clk), .rst_n(rst_n), .instr(instr0), .pc(pc0), .bank(bank0), .home_bank(home0), .base(base0),
-    .sm_in(rotr(sm_in, base0)), .pins_out(out0), .pins_oe(oe0),
-    .irq(irq), .irq_set(irq_set0), .irq_clr(irq_clr0),
-    .host_en(host_sel[0]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
+  pio_block blk0 (
+    .clk(clk), .rst_n(rst_n), .sm_in(sm_in),
+    .host_sel(host_sel[1:0]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
-    .host_pair(host_pair),
-    .host_tx_wr(host_tx_wr_en && host_sel[0]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd_en && !rsel),
-    .running(running0), .tx_full(tx_full0), .tx_empty(tx_empty0), .tx_drained(tx_drained0),
-    .rx_full(rx_full0), .rx_empty(rx_empty0), .rx_rdata(rx_rdata0)
+    .host_pair(host_pair), .host_imem_we(host_imem_we), .host_imem_addr(host_imem_addr),
+    .host_imem_wdata(host_imem_wdata),
+    .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
+    .host_rx_rd({host_rx_rd_en && rsel == 2'd1, host_rx_rd_en && rsel == 2'd0}),
+    .out0(out0), .out1(out1), .oe0(oe0), .oe1(oe1), .irq(irq_b0),
+    .running(running[1:0]), .tx_full(tx_full[1:0]), .tx_drained(tx_drained[1:0]),
+    .rx_full(rx_full[1:0]), .rx_empty(rx_empty[1:0]), .rx_rdata0(rx_rdata0), .rx_rdata1(rx_rdata1)
   );
 
-  pio_sm #(.BANK_RESET(2'd1)) sm1 (
-    .clk(clk), .rst_n(rst_n), .instr(instr1), .pc(pc1), .bank(bank1), .home_bank(home1), .base(base1),
-    .sm_in(rotr(sm_in, base1)), .pins_out(out1), .pins_oe(oe1),
-    .irq(irq), .irq_set(irq_set1), .irq_clr(irq_clr1),
-    .host_en(host_sel[1]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
+  pio_block blk1 (
+    .clk(clk), .rst_n(rst_n), .sm_in(sm_in),
+    .host_sel(host_sel[3:2]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
-    .host_pair(host_pair),
-    .host_tx_wr(host_tx_wr_en && host_sel[1]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd_en && rsel),
-    .running(running1), .tx_full(tx_full1), .tx_empty(tx_empty1), .tx_drained(tx_drained1),
-    .rx_full(rx_full1), .rx_empty(rx_empty1), .rx_rdata(rx_rdata1)
+    .host_pair(host_pair), .host_imem_we(host_imem_we), .host_imem_addr(host_imem_addr),
+    .host_imem_wdata(host_imem_wdata),
+    .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
+    .host_rx_rd({host_rx_rd_en && rsel == 2'd3, host_rx_rd_en && rsel == 2'd2}),
+    .out0(out2), .out1(out3), .oe0(oe2), .oe1(oe3), .irq(irq_b1),
+    .running(running[3:2]), .tx_full(tx_full[3:2]), .tx_drained(tx_drained[3:2]),
+    .rx_full(rx_full[3:2]), .rx_empty(rx_empty[3:2]), .rx_rdata0(rx_rdata2), .rx_rdata1(rx_rdata3)
   );
 
   // ui_in  = input pins (WAIT, IN, MOV)
@@ -214,12 +155,13 @@ module tt_um_ryanalumkal (
     .cs_n      (spi_cs_n),
     .mosi      (spi_mosi),
     .miso      (spi_miso),
-    .running   (rsel ? running1  : running0),
-    .tx_full   (rsel ? tx_full1  : tx_full0),
-    .tx_empty  (rsel ? tx_drained1 : tx_drained0),
-    .rx_full   (rsel ? rx_full1  : rx_full0),
-    .rx_empty  (rsel ? rx_empty1 : rx_empty0),
-    .rx_rdata  (rsel ? rx_rdata1 : rx_rdata0),
+    .running   (running[rsel]),
+    .tx_full   (tx_full[rsel]),
+    .tx_empty  (tx_drained[rsel]),
+    .rx_full   (rx_full[rsel]),
+    .rx_empty  (rx_empty[rsel]),
+    .rx_rdata  ((rsel == 2'd0) ? rx_rdata0 : (rsel == 2'd1) ? rx_rdata1 :
+                (rsel == 2'd2) ? rx_rdata2 : rx_rdata3),
     .imem_we   (host_imem_we),
     .imem_addr (host_imem_addr),
     .imem_wdata(host_imem_wdata),
@@ -227,9 +169,10 @@ module tt_um_ryanalumkal (
     .tx_wdata  (host_tx_wdata),
     .rx_rd_en  (host_rx_rd_en),
     .sel       (host_sel),
-    .irq       (irq),
+    .irq       ({irq_b1, irq_b0}),
     .pincfg    (pincfg),
-    .owner     (owner),
+    .owner_lo  (owner_lo),
+    .owner_hi  (owner_hi),
     .host_cmd  (host_cmd),
     .host_data (host_data),
     .host_op   (host_op),
@@ -243,7 +186,7 @@ module tt_um_ryanalumkal (
   assign uo_out  = pins_out;
   // uio[6:4]: the pad (PINCFG not OFF), else SM0's status output
   wire [2:0] pad_on  = {pincfg[3:2] != PAD_OFF, pincfg[5:4] != PAD_OFF, pincfg[7:6] != PAD_OFF};
-  wire [2:0] st_out  = {running0, !rx_empty0, tx_full0};
+  wire [2:0] st_out  = {running[0], !rx_empty[0], tx_full[0]};
   wire [2:0] hi_oe   = (pad_on & {pad_oe[1], pad_oe[2], pad_oe[3]}) | ~pad_on;
   wire [2:0] hi_out  = (pad_on & {pad_out[1], pad_out[2], pad_out[3]}) | (~pad_on & st_out);
   assign uio_out = {pad_out[0], hi_out, 1'b0, spi_miso, 2'b00};
@@ -254,6 +197,178 @@ module tt_um_ryanalumkal (
 
 `ifdef FORMAL
   `include "top_props.vh"
+`endif
+
+endmodule
+
+
+// One PIO block: two state machines, their 128-word instruction memory (four
+// banks of 32) and four IRQ flags. Each state machine starts in its home bank
+// (SMCFG; the first bank 0 and the second bank 1 by default) and can far jump
+// into any other (MOV PC / OUT PC), so a program can be up to 128 words, or the
+// two state machines can run different programs or share one.
+module pio_block (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire  [7:0] sm_in,          // physical input pins
+  input  wire  [1:0] host_sel,       // SELECT bits of this block's state machines
+  input  wire        host_cmd,
+  input  wire        host_data,
+  input  wire  [3:0] host_op,
+  input  wire  [3:0] host_arg,
+  input  wire  [4:0] host_idx,
+  input  wire  [7:0] host_byte,
+  input  wire  [7:0] host_hi,
+  input  wire        host_pair,
+  input  wire        host_imem_we,
+  input  wire  [4:0] host_imem_addr,
+  input  wire [15:0] host_imem_wdata,
+  input  wire        host_tx_wr,
+  input  wire  [7:0] host_tx_wdata,
+  input  wire  [1:0] host_rx_rd,     // READ_RX pops this state machine's RX FIFO
+  output wire  [7:0] out0,           // physical pins (rotated by the pin base)
+  output wire  [7:0] out1,
+  output wire  [7:0] oe0,
+  output wire  [7:0] oe1,
+  output reg   [3:0] irq,
+  output wire  [1:0] running,
+  output wire  [1:0] tx_full,
+  output wire  [1:0] tx_drained,
+  output wire  [1:0] rx_full,
+  output wire  [1:0] rx_empty,
+  output wire  [7:0] rx_rdata0,
+  output wire  [7:0] rx_rdata1
+);
+
+  wire  [4:0] pc0, pc1;
+  wire  [1:0] bank0, bank1;  // the bank each state machine runs now
+  wire  [1:0] home0, home1;  // SMCFG banks: WRITE_IMEM targets
+  wire  [2:0] base0, base1;  // pin base: SM pin i is physical pin (i + base) mod 8
+  wire  [7:0] smo0, smo1, smoe0, smoe1;  // state machine pins (not rotated)
+  wire  [3:0] irq_set0, irq_set1, irq_clr0, irq_clr1;
+  wire        tx_empty0, tx_empty1;
+
+  // IMEM write port: no reset, so a program survives rst_n. Writes are allowed
+  // while running (like RP2040 PIO). WRITE_IMEM writes the bank of every
+  // selected state machine.
+  wire  [3:0] imem_bank_we;
+  wire  [4:0] imem_addr;
+  wire [15:0] imem_wdata;
+`ifdef FORMAL
+  // Formal: the solver may write any word to any address on any cycle. That is
+  // a superset of what the SPI host can do, so properties must hold for ANY
+  // program, including one rewritten while running.
+  (* anyseq *) reg  [3:0] f_imem_bank_we;
+  (* anyseq *) reg  [4:0] f_imem_addr;
+  (* anyseq *) reg [15:0] f_imem_wdata;
+  assign imem_bank_we = f_imem_bank_we;
+  assign imem_addr    = f_imem_addr;
+  assign imem_wdata   = f_imem_wdata;
+`else
+  assign imem_bank_we = {4{host_imem_we}} &
+                        (({4{host_sel[0]}} & (4'd1 << home0)) | ({4{host_sel[1]}} & (4'd1 << home1)));
+  assign imem_addr    = host_imem_addr;
+  assign imem_wdata   = host_imem_wdata;
+`endif
+
+`ifdef IMEM_LATCH
+  // Latches (half the area of flip-flops, and no hold multiplexer). A word's
+  // latch is open for the clock cycle after its write strobe: the strobe goes
+  // through one more flip-flop (bank_we_q, glitch-free), and the address and
+  // data, which the SPI interface holds until the next write (128+ cycles
+  // later), are stable from before the latch opens until after it closes.
+  reg [3:0] bank_we_q;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) bank_we_q <= 4'd0;
+    else        bank_we_q <= imem_bank_we;
+  end
+  wire [16*128-1:0] imem_flat;
+  genvar gw;
+  generate
+    for (gw = 0; gw < 128; gw = gw + 1) begin : word
+      wire       open = bank_we_q[gw / 32] && (imem_addr == gw % 32);
+      reg [15:0] q;
+      /* verilator lint_off LATCH */
+      always @(*) if (open) q = imem_wdata;
+      /* verilator lint_on LATCH */
+      assign imem_flat[16*gw +: 16] = q;
+    end
+  endgenerate
+  wire [15:0] instr0 = imem_flat[16*{bank0, pc0} +: 16];
+  wire [15:0] instr1 = imem_flat[16*{bank1, pc1} +: 16];
+`else
+  // Flip-flops (formal, FPGA and the RTL testbench)
+  reg  [15:0] instruction_memory [0:127];
+  always @(posedge clk) begin
+    if (imem_bank_we[0]) instruction_memory[{2'd0, imem_addr}] <= imem_wdata;
+    if (imem_bank_we[1]) instruction_memory[{2'd1, imem_addr}] <= imem_wdata;
+    if (imem_bank_we[2]) instruction_memory[{2'd2, imem_addr}] <= imem_wdata;
+    if (imem_bank_we[3]) instruction_memory[{2'd3, imem_addr}] <= imem_wdata;
+  end
+  wire [15:0] instr0 = instruction_memory[{bank0, pc0}];
+  wire [15:0] instr1 = instruction_memory[{bank1, pc1}];
+`endif
+
+  // Pin mapping. Each state machine has 8 pins, rotated by its pin base onto
+  // the 8 physical pins, so a program written for pins 0-1 runs on pins 4-5
+  // with base 4. OWNER (top level) picks which state machine drives each
+  // physical pin; all of them read every pin.
+  function [7:0] rotl(input [7:0] v, input [2:0] b);  // SM pin i -> physical (i + b)
+    reg [15:0] t;
+    begin
+      t    = {v, v} << b;
+      rotl = t[15:8];
+    end
+  endfunction
+  function [7:0] rotr(input [7:0] v, input [2:0] b);  // physical (i + b) -> SM pin i
+    reg [15:0] t;
+    begin
+      t    = {v, v} >> b;
+      rotr = t[7:0];
+    end
+  endfunction
+  assign out0 = rotl(smo0, base0);
+  assign out1 = rotl(smo1, base1);
+  assign oe0  = rotl(smoe0, base0);
+  assign oe1  = rotl(smoe1, base1);
+
+  // IRQ flags, shared by the block's state machines: IRQ sets or clears one,
+  // WAIT IRQ waits for one. A set wins over a clear in the same cycle.
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) irq <= 4'd0;
+    else        irq <= (irq & ~(irq_clr0 | irq_clr1)) | irq_set0 | irq_set1;
+  end
+
+  pio_sm #(.BANK_RESET(2'd0)) sm0 (
+    .clk(clk), .rst_n(rst_n), .instr(instr0), .pc(pc0), .bank(bank0), .home_bank(home0), .base(base0),
+    .sm_in(rotr(sm_in, base0)), .pins_out(smo0), .pins_oe(smoe0),
+    .irq(irq), .irq_set(irq_set0), .irq_clr(irq_clr0),
+    .host_en(host_sel[0]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
+    .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
+    .host_pair(host_pair),
+    .host_tx_wr(host_tx_wr && host_sel[0]), .host_tx_wdata(host_tx_wdata),
+    .host_rx_rd(host_rx_rd[0]),
+    .running(running[0]), .tx_full(tx_full[0]), .tx_empty(tx_empty0), .tx_drained(tx_drained[0]),
+    .rx_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0)
+  );
+
+  pio_sm #(.BANK_RESET(2'd1)) sm1 (
+    .clk(clk), .rst_n(rst_n), .instr(instr1), .pc(pc1), .bank(bank1), .home_bank(home1), .base(base1),
+    .sm_in(rotr(sm_in, base1)), .pins_out(smo1), .pins_oe(smoe1),
+    .irq(irq), .irq_set(irq_set1), .irq_clr(irq_clr1),
+    .host_en(host_sel[1]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
+    .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
+    .host_pair(host_pair),
+    .host_tx_wr(host_tx_wr && host_sel[1]), .host_tx_wdata(host_tx_wdata),
+    .host_rx_rd(host_rx_rd[1]),
+    .running(running[1]), .tx_full(tx_full[1]), .tx_empty(tx_empty1), .tx_drained(tx_drained[1]),
+    .rx_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1)
+  );
+
+  wire _unused_blk = &{tx_empty0, tx_empty1, 1'b0};
+
+`ifdef FORMAL
+  `include "block_props.vh"
 `endif
 
 endmodule
@@ -1167,7 +1282,7 @@ endmodule
 // Each cs_n-low transaction starts with a command byte {op[3:0], arg[3:0]};
 // MISO returns the status byte while the command shifts in.
 // Commands marked * go to the state machines chosen by SELECT (SM0 after
-// reset); STATUS and READ_RX read SM1 only when SM1 alone is selected.
+// reset); STATUS and READ_RX read the lowest-numbered selected one.
 //   0x00  STATUS      clear sticky tx_ovf / rx_udf (after reporting them)
 //   0x1a  WRITE_IMEM* {hi, lo} pairs, written at a, a+1, ... (wraps at 32) in
 //                     the IMEM bank of each selected state machine
@@ -1182,9 +1297,10 @@ endmodule
 //   0x9p  BITCLK*     p = {resync enable, resync pin}, then optional {hi, lo}: the bit
 //                     clock period in quarter state machine cycles (default 40)
 //   0xC0  SMCFG*      1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
-//   0xD0  OWNER       1 byte: bit k set = SM1 drives physical pin k (default 0: SM0)
-//   0xEm  SELECT      m[0] SM0, m[1] SM1: the state machines * commands go to;
-//                     a following byte returns the IRQ flags
+//   0xD0  OWNER       1 or 2 bytes: physical pin k is driven by state machine
+//                     {second[k], first[k]} (default 0: SM0); one byte clears the second
+//   0xEm  SELECT      m[k] SM k: the state machines * commands go to; a following
+//                     byte returns the IRQ flags {block 1, block 0}
 //   0xF0  EXEC*       {hi, lo}: the state machine runs this instruction once, next
 //                     (even while halted), without advancing its PC
 // Status: {running, tx_full, tx_empty, rx_full, rx_empty, tx_ovf, rx_udf, 1}
@@ -1207,10 +1323,11 @@ module spi_host_if (
   output reg         tx_wr_en,
   output reg   [7:0] tx_wdata,
   output reg         rx_rd_en,
-  output reg   [1:0] sel,
-  input  wire  [3:0] irq,
+  output reg   [3:0] sel,
+  input  wire  [7:0] irq,
   output reg   [7:0] pincfg,
-  output reg   [7:0] owner,
+  output reg   [7:0] owner_lo,
+  output reg   [7:0] owner_hi,
   // Host bus to the state machines (see pio_sm)
   output wire        host_cmd,
   output wire        host_data,
@@ -1310,9 +1427,10 @@ module spi_host_if (
       tx_wr_en      <= 0;
       tx_wdata      <= 0;
       rx_rd_en      <= 0;
-      sel           <= 2'b01;
+      sel           <= 4'b0001;
       pincfg        <= PINCFG_RESET;
-      owner         <= 8'h00;
+      owner_lo      <= 8'h00;
+      owner_hi      <= 8'h00;
     end else begin
       sck_q  <= {sck_q[1:0], sck};
       cs_q   <= {cs_q[1:0], cs_n};
@@ -1357,7 +1475,7 @@ module spi_host_if (
                 tx_ovf <= 1'b0;
                 rx_udf <= 1'b0;
               end
-              CMD_SELECT: sel <= rx_byte[1:0];
+              CMD_SELECT: sel <= rx_byte[3:0];
               default: ;
             endcase
           end else begin
@@ -1369,7 +1487,13 @@ module spi_host_if (
             end
             case (cmd_op)
               CMD_PINCFG: if (didx == 5'd0) pincfg <= rx_byte;
-              CMD_OWNER:  if (didx == 5'd0) owner  <= rx_byte;
+              CMD_OWNER: begin
+                if (didx == 5'd0) begin
+                  owner_lo <= rx_byte;
+                  owner_hi <= 8'h00;
+                end
+                if (didx == 5'd1) owner_hi <= rx_byte;
+              end
               CMD_WRITE_IMEM, CMD_WRITE_IMEM_HI: if (hi_valid) begin
                 imem_we    <= 1'b1;
                 imem_addr  <= addr;
@@ -1397,7 +1521,7 @@ module spi_host_if (
               rx_slot       <= 1'b1;
               rx_slot_valid <= !rx_empty;
             end else if (have_cmd && cmd_op == CMD_SELECT) begin
-              tx_shift <= {4'd0, irq};
+              tx_shift <= irq;
             end else begin
               tx_shift <= 8'h00;
             end

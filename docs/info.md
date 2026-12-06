@@ -9,15 +9,16 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-This project is a pair of small programmable I/O state machines inspired by the RP2040 PIO block. A host loads
+This project is four small programmable I/O state machines inspired by the RP2040 PIO block. A host loads
 short programs into them over SPI, and the programs then drive the GPIO pins to emulate serial protocols.
-Ready-made programs for UART, SPI (controller and target), I2C (controller and target) and low-speed USB (host
-and device) are described below. The two state machines can run two protocols at once, or share one, such as
-a receiver and a transmitter on the same bus (see Two state machines).
+Ready-made programs for UART, SPI (controller and target), I2C (controller and target), low-speed USB (host
+and device) and CAN are described below. The state machines can run up to four protocols at once, or pair up
+on one, such as a receiver and a transmitter on the same bus (see Four state machines in two blocks).
 
-The chip has a 128-word × 16-bit instruction memory in four banks of 32 words. A state machine starts in its
-home bank and can far jump into the others, so one program can be up to 128 words. The programs survive
-`rst_n`. Each state machine has:
+The state machines come in two blocks of two, like RP2040's two PIO blocks. Each block has a 128-word × 16-bit
+instruction memory in four banks of 32 words, built from latches. A state machine starts in its home bank and
+can far jump into the others in its block, so one program can be up to 128 words, and the two blocks can hold
+two such programs (USB and CAN, for example) at once. The programs survive `rst_n`. Each state machine has:
 
 - 8-bit `X` and `Y` scratch registers.
 - An 8-bit input shift register (ISR) and output shift register (OSR).
@@ -190,38 +191,41 @@ For low-speed USB with D+ on pin 0 and D- on pin 1 (J is D+ low): `cmd_linecfg(p
 idle=0, stuff=6)`. `SET LINE` doesn't produce SYNC or EOP: the program sends SYNC as data bits and drives the
 SE0 of EOP itself with `SET PINS`.
 
-### Two state machines
+### Four state machines in two blocks
 
-SM0 and SM1 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder and CRC unit,
-and the host sets each one up separately with SELECT. They share the pins, the instruction memory and four IRQ
-flags.
+SM0-SM3 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder and CRC unit, and
+the host sets each one up separately with SELECT. SM0 and SM1 form block 0, SM2 and SM3 block 1. The two state
+machines of a block share its instruction memory and four IRQ flags; all four share the pins.
 
-- **Programs.** The instruction memory holds 128 words in four banks. SM0 starts in bank 0 and SM1 in bank 1 by
-  default (their home banks, set with SMCFG). A program of up to 32 words stays in its bank; a longer one far
-  jumps between banks. SMCFG can point both state machines at the same bank, so two copies of one protocol need
-  the program loaded only once.
+- **Programs.** Each block's instruction memory holds 128 words in four banks. The first state machine of a
+  block starts in bank 0 and the second in bank 1 by default (their home banks, set with SMCFG). A program of up
+  to 32 words stays in its bank; a longer one far jumps between banks of its block. SMCFG can point both state
+  machines of a block at the same bank, so two copies of one protocol need the program loaded only once. Bank
+  numbers are per block, so a program runs the same in either block.
 - **Pins.** Programs use state machine pins 0-7, and the pin base in SMCFG says where those are: state machine
   pin `i` is physical pin `(i + base) mod 8`, for inputs and outputs alike. With base 4, a program written for
   pins 0-2 uses `ui_in[6:4]` and `uo_out[6:4]`, and its side-set pin 1 is physical pin 5. OWNER chooses which
-  state machine drives each physical pin (including its pad and PINDIRS bit); both read every pin.
-- **IRQ flags.** `IRQ SET n` and `IRQ CLEAR n` (`n` = 0-3) set and clear a flag that both state machines and
-  the host see (the host reads them after a SELECT command, and sets them with EXEC).
+  state machine drives each physical pin (including its pad and PINDIRS bit); all of them read every pin.
+- **IRQ flags.** `IRQ SET n` and `IRQ CLEAR n` (`n` = 0-3) set and clear a flag of the block, which both its
+  state machines and the host see (the host reads both blocks' flags after a SELECT command, and sets them with
+  EXEC). A CTRL reset of a state machine clears its block's flags.
   `WAIT 1 IRQ n` waits for flag `n` and clears it as it continues, so each `IRQ SET` releases one waiter.
   `WAIT 0 IRQ n` waits until the flag is clear, so a state machine can raise a flag and then wait until the
   other has taken it. A set wins over a clear in the same cycle. Unlike RP2040, the IRQ instruction's wait bit is
   ignored: follow `IRQ SET n` with `WAIT 0 IRQ n` instead.
 
-For example, two UARTs, the second on pins 4-5:
+For example, four UARTs on pins 0, 2, 4 and 6, one copy of the program per block:
 
 ```python
 import pioemu as P
-send(P.cmd_write_imem(0, P.padded(P.UART_TX)))   # SM0 is selected after reset
-send(P.cmd_select(P.SM1))
-send(P.cmd_write_imem(0, P.padded(P.UART_TX)))   # SM1's bank
-send(P.cmd_smcfg(base=4, bank=1))
-send(P.cmd_owner(0xF0))                          # SM1 drives pins 4-7
-send(P.cmd_select(P.SM_BOTH))
-send(P.cmd_ctrl(P.CTRL_RUN))                     # both start on the same clock
+send(P.cmd_select(P.SM0 | P.SM2))
+send(P.cmd_write_imem(0, P.padded(P.UART_TX)))   # bank 0 of both blocks
+for k, sm in enumerate((P.SM0, P.SM1, P.SM2, P.SM3)):
+    send(P.cmd_select(sm))
+    send(P.cmd_smcfg(base=2 * k, bank=0))        # SM k: pins 2k-2k+1, bank 0
+send(P.cmd_owner(*P.owner_masks({0: 0, 2: 1, 4: 2, 6: 3})))
+send(P.cmd_select(P.SM_ALL))
+send(P.cmd_ctrl(P.CTRL_RUN))                     # all four start on the same clock
 ```
 
 The status outputs on `uio[6:4]` are SM0's.
@@ -229,7 +233,7 @@ The status outputs on `uio[6:4]` are SM0's.
 ### Pins
 
 `ui_in` is the input pins (`WAIT`, `IN`, `MOV`). `uo_out` is the output pins (`SET`, `OUT`, `MOV`). This section
-uses state machine pin numbers with pin base 0, the default; see Two state machines for
+uses state machine pin numbers with pin base 0, the default; see Four state machines in two blocks for
 other bases. `SET PINS` zero-extends its 5-bit immediate, so it also clears `uo_out[7:5]`. Use `OUT PINS` or `MOV PINS` to drive
 the upper pins.
 
@@ -308,14 +312,14 @@ shifts in, `MISO` returns the status byte.
 | `0xB0` | LINECFG | 2 bytes, `[7:0]` then `[11:8]` | Line coder setup (see Line coder). Default 0 |
 | `0x80` | PINCFG | 1 byte | Pad modes of pins 0-3, 2 bits each (see Pins). Default `0x02` |
 | `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins, all four IRQ flags; not the program). `c[3]`: flush both FIFOs |
-| `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `[4:3]` home IMEM bank, `[5]` FIFO transactions (see Two state machines). Default: base 0, SM0 bank 0, SM1 bank 1, no transactions |
-| `0xD0` | OWNER | 1 byte | Bit `k` set: SM1 drives physical pin `k`. Default `0x00` (SM0 drives every pin) |
-| `0xEm` | SELECT | none, or 1 to read | `m[0]` SM0, `m[1]` SM1: the state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the four IRQ flags |
+| `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `[4:3]` home IMEM bank, `[5]` FIFO transactions (see Four state machines in two blocks). Default: base 0, the first state machine of each block bank 0, the second bank 1, no transactions |
+| `0xD0` | OWNER | 1 or 2 bytes | Physical pin `k` is driven by state machine `{second[k], first[k]}` (one byte: the second is 0, so bit `k` picks SM1 over SM0). Default 0 (SM0 drives every pin) |
+| `0xEm` | SELECT | none, or 1 to read | `m[k]`: SM `k`. The state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the IRQ flags, block 0 in `[3:0]` and block 1 in `[7:4]` |
 | `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps) |
 
 SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG and EXEC; each state machine
 has its own copy of everything these set. With both selected, writes go to both, which starts them on the same
-clock (`0xE3`, then `0x41`). STATUS and READ_RX read SM1 only when SM1 alone is selected, and SM0 otherwise.
+clock (`0xE3`, then `0x41`). STATUS and READ_RX read the lowest-numbered selected state machine.
 PINCFG and OWNER are shared. After reset SM0 is selected, so a host that never sends SELECT
 drives SM0 alone.
 
@@ -440,7 +444,11 @@ run(can.send(0x123, [1, 2, 3]))       # True once ACKed (False: no other node AC
 run(can.received())                   # [(ident, data, rtr), ...]
 ```
 
-The host builds each frame, CRC included, and SM0 adds the stuff bits. Not handled: extended (29-bit) frames are
+The host builds each frame, CRC included, and SM0 adds the stuff bits.
+
+Both the USB and CAN drivers take `block=1` to run in SM2 and SM3 instead, so one chip can run USB in block 0 and
+CAN in block 1 at once: their pins don't overlap (USB on `uio[6:4]`, CAN on `uio[7]`). Pass `pins=False` to
+both setups and send PINCFG and OWNER once for the two (`test/test_multi.py` shows how). Not handled: extended (29-bit) frames are
 dropped, and no error or overload frames are sent. A bad frame is dropped, and a lost or broken transmission is
 retried.
 
@@ -452,6 +460,8 @@ The design is checked in simulation with cocotb and with formal proofs:
 cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
 make protocols   # the six protocol programs, low-speed USB and CAN: against software peers, and chip to chip
+make IMEM_LATCH=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks
+                 # the same with the latch instruction memory the chip is built with
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
 ../formal/run_formal.sh
 ```
@@ -465,6 +475,8 @@ make rig         # the DE1-SoC test rig top level, with the testbench playing th
 - `test/test_can.py` runs CAN between the two chips and a software CAN node on a wired-AND bus. It checks every
   frame bit for bit (stuff bits included), arbitration, ACKs, frames with a bad CRC or a stuffing error, and a
   transceiver on separate TXD/RXD pins.
+- `test/test_blocks.py` runs all four state machines at once and checks each block's own instruction memory and
+  IRQ flags, OWNER and SELECT. `test/test_multi.py` runs USB in block 0 and CAN in block 1 of both chips at once.
 - `test/test_features.py` and `test/test_two_sm.py` test EXEC, far jumps, status bits, FIFO transactions, CRC
   setup B, the second state machine, pin bases and IRQ flags.
 - `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run

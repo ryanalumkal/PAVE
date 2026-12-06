@@ -483,9 +483,53 @@ def test_can_arbitration(rig):
     check(got_b == [(0x245, [0xA], False)], "B got %r (A must lose to 0x244)" % got_b)
 
 
+def test_usb_and_can_together(rig):
+    """One protocol per PIO block on both chips: USB in block 0 (A host, B
+    device, on the internal USB bus) and CAN in block 1 (on the shared SDA
+    line). The CAN frames arbitrate and go out during a USB transaction."""
+    sw = rig.probe()["sw"]
+    if sw < 2:
+        return "SKIP (USB needs SW[1:0] = 10 or 11)"
+    rig.fresh(usb=True)
+    A = lambda gen: UP.run(gen, rig.a.xfer)  # noqa: E731
+    B = lambda gen: UP.run(gen, rig.b.xfer)  # noqa: E731
+    host, dev = UP.Host(SM_HZ[sw], block=0), UP.Device(SM_HZ[sw], block=0)
+    can_a, can_b = C.Can(SM_HZ[sw], 500_000, block=1), C.Can(SM_HZ[sw], 500_000, block=1)
+
+    def pins():
+        yield P.cmd_pincfg(*UP.PIN_SETUP)
+        yield P.cmd_owner(*P.owner_masks({0: 2, 1: 0, 2: 0, 3: 0}))
+    B(dev.setup(pins=False))
+    B(can_b.setup(pins=False))
+    B(pins())
+    A(host.setup(pins=False))
+    A(can_a.setup(pins=False))
+    A(pins())
+    time.sleep(0.05)
+    # B queues first while A's write is still on its way: whichever starts
+    # first, both frames must get through
+    check(B(can_b.queue(0x0AA, CAN_STUFFY)) and A(can_a.queue(0x123, [1, 2, 3])), "queue")
+    get_desc = U.setup_packet(0x80, U.GET_DESCRIPTOR, U.DESC_DEVICE << 8, 0, 8)
+    res = A(host.transaction(U.token(U.PID_SETUP, 0, 0), U.data(U.PID_DATA0, get_desc)))
+    check(res == (UP.RES_OK, U.handshake(U.PID_ACK)), "USB SETUP: %r" % (res,))
+    rec = B(dev.received())
+    check(rec and rec[0] == U.PID_SETUP and U.check(rec[2]) == (U.PID_DATA0, get_desc), "USB received %r" % (rec,))
+    for run, can in ((A, can_a), (B, can_b)):
+        r = None
+        for _ in range(50):
+            r = run(can.result())
+            if r is not None:
+                break
+        check(r is True, "CAN frame not ACKed: %r" % r)
+    got_a, got_b = A(can_a.received()), B(can_b.received())
+    check(got_a == [(0x0AA, CAN_STUFFY, False)], "A got %r" % got_a)
+    check(got_b == [(0x123, [1, 2, 3], False)], "B got %r" % got_b)
+
+
 TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
          test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
-         test_usb_enumeration, test_can_two_chips, test_can_arbitration]
+         test_usb_enumeration, test_can_two_chips, test_can_arbitration,
+         test_usb_and_can_together]
 
 
 def main():

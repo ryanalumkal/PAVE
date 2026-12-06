@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
+`# SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
 # SPDX-License-Identifier: Apache-2.0
 """Shared host-side library for the protocol emulator.
 
@@ -46,16 +46,26 @@ CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
 CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
 CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
 CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
-CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [3] IMEM bank
-CMD_OWNER = 0xD0   # then 1 byte: bit k set = SM1 drives physical pin k
-CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit 0 SM0, bit 1 SM1);
-                   #   a following byte returns the four IRQ flags
+CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
+CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
+CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
+                   #   a following byte returns the IRQ flags {block 1, block 0}
 CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
 
-# Two state machines. SELECT picks which ones the per-state-machine commands
-# (WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG)
-# go to; STATUS and READ_RX read SM1 only when SM1 alone is selected.
-SM0, SM1, SM_BOTH = 1, 2, 3
+# Four state machines in two blocks (SM0-SM1 block 0, SM2-SM3 block 1; each
+# block has its own 128-word instruction memory and four IRQ flags). SELECT
+# picks which ones the per-state-machine commands (WRITE_IMEM, WRITE_TX,
+# READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG, EXEC) go to; STATUS and
+# READ_RX read the lowest-numbered selected one.
+SM0, SM1, SM2, SM3 = 1, 2, 4, 8
+SM_BOTH = SM0 | SM1          # block 0
+SM_BLOCK1 = SM2 | SM3
+SM_ALL = 15
+
+
+def block_sms(block):
+    """(first, second, both) SELECT masks of a block's state machines."""
+    return (SM0, SM1, SM_BOTH) if block == 0 else (SM2, SM3, SM_BLOCK1)
 
 # Pad modes (PINCFG): state machine pin k (0-3) can use pad uio[7-k]
 PAD_OFF, PAD_PP, PAD_OD, PAD_IN = range(4)  # status output / push-pull / open drain / input
@@ -89,8 +99,9 @@ def cmd_ctrl(bits):
 
 
 def cmd_select(mask):
-    """Send later per-state-machine commands to SM0, SM1 or SM_BOTH (sticky; SM0 after reset)."""
-    return [CMD_SELECT | (mask & 3)]
+    """Send later per-state-machine commands to the state machines in mask
+    (SM0 | SM1 | SM2 | SM3; sticky; SM0 after reset)."""
+    return [CMD_SELECT | (mask & 15)]
 
 
 def cmd_smcfg(base=0, bank=None, txn=False):
@@ -104,8 +115,8 @@ def cmd_smcfg(base=0, bank=None, txn=False):
 
 def cmd_irq_flags(mask=1):
     """SELECT mask (send the one in use to keep it) plus one byte: reply[1] is
-    the four IRQ flags."""
-    return [CMD_SELECT | (mask & 3), 0x00]
+    the IRQ flags, block 0 in bits 3:0 and block 1 in bits 7:4."""
+    return [CMD_SELECT | (mask & 15), 0x00]
 
 
 def cmd_exec(instr):
@@ -114,9 +125,20 @@ def cmd_exec(instr):
     return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF]
 
 
-def cmd_owner(sm1_pins):
-    """Physical pins driven by SM1 (bit k = pin k); the rest stay with SM0."""
-    return [CMD_OWNER, sm1_pins & 0xFF]
+def cmd_owner(sm1_pins=0, block1_pins=None):
+    """Which state machine drives each physical pin: pin k is driven by SM
+    {block1_pins[k], sm1_pins[k]} (so with block1_pins clear, sm1_pins picks
+    SM1 over SM0). See owner_masks() to build both from a pin -> SM map."""
+    if block1_pins is None:
+        return [CMD_OWNER, sm1_pins & 0xFF]
+    return [CMD_OWNER, sm1_pins & 0xFF, block1_pins & 0xFF]
+
+
+def owner_masks(pin_sm):
+    """{physical pin: state machine 0-3} -> cmd_owner() arguments."""
+    lo = sum(1 << k for k, sm in pin_sm.items() if sm & 1)
+    hi = sum(1 << k for k, sm in pin_sm.items() if sm & 2)
+    return lo, hi
 
 
 def cmd_write_imem(addr, words):

@@ -151,7 +151,7 @@ def halt(address):
 
 
 def sm(dut):
-    return dut.user_project.sm0
+    return dut.user_project.blk0.sm0
 
 
 async def start_clock(dut):

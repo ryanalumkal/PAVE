@@ -382,8 +382,13 @@ def _load(program, sm_mask, base, txn):
     yield P.cmd_smcfg(base=base, bank=0, txn=txn)
 
 
-def _line_setup(sm_hz):
-    yield P.cmd_pincfg(P.PAD_OD, P.PAD_PP, P.PAD_PP, P.PAD_PP)   # uio[6:4] push-pull
+PIN_SETUP = (P.PAD_OD, P.PAD_PP, P.PAD_PP, P.PAD_PP)   # PINCFG: uio[6:4] push-pull
+
+
+def _line_setup(sm_hz, block):
+    if block is not None:   # pads, and pins 1-3 to the block's first state machine
+        yield P.cmd_pincfg(*PIN_SETUP)
+        yield P.cmd_owner(*P.owner_masks({k: 2 * block for k in (1, 2, 3)}))
     yield P.cmd_linecfg(pin=0, diff=True, nrzi=True, idle=0, stuff=6)
     yield P.cmd_bitclk(sm_hz / U.BIT_HZ, resync_pin=0)
 
@@ -399,8 +404,9 @@ def _read_fifo(limit=64):
     return out
 
 
-def _flags(mask):
-    return (yield P.cmd_irq_flags(mask))[1]
+def _flags(mask, block=0):
+    """The IRQ flags of the block (SELECT mask stays as given)."""
+    return ((yield P.cmd_irq_flags(mask))[1] >> (4 * block)) & 15
 
 
 def _exec(*instrs):
@@ -411,28 +417,31 @@ def _exec(*instrs):
 class Host:
     """Chip as USB host (SM0)."""
 
-    def __init__(self, sm_hz):
-        self.sm_hz = sm_hz
+    def __init__(self, sm_hz, block=0):
+        self.sm_hz, self.block = sm_hz, block
+        self.s0, self.s1, self.sb = P.block_sms(block)
 
-    def setup(self):
-        yield P.cmd_select(P.SM_BOTH)
+    def setup(self, pins=True):
+        """pins: also set the pads (PINCFG) and give pins 1-3 to this block's
+        first state machine (OWNER); False if the caller sets them up itself."""
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_SM_RST | P.CTRL_FIFO_CLR)   # halt
-        yield from _line_setup(self.sm_hz)
-        yield P.cmd_select(P.SM0)
+        yield from _line_setup(self.sm_hz, self.block if pins else None)
+        yield P.cmd_select(self.s0)
         for t in P.cmd_crc(*P.CRC_USB16):
             yield t
-        yield from _load(host_program(self.sm_hz), P.SM0, base=1, txn=False)
+        yield from _load(host_program(self.sm_hz), self.s0, base=1, txn=False)
         yield P.cmd_ctrl(P.CTRL_SM_RST)
         yield from _exec(P.set_(PINS, HOST_J), P.set_(PINDIRS, HOST_IDLE_DIRS))
         yield P.cmd_ctrl(P.CTRL_RUN)
 
     def keepalive(self, on):
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield from _exec(P.irq(F_KEEPALIVE, clear=not on))
 
     def bus_reset(self, on):
         """Drive SE0 (on), or release the bus back to J."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         if on:
             yield from _exec(P.set_(PINS, HOST_SE0), P.set_(PINDIRS, HOST_TX_DIRS))
         else:
@@ -441,7 +450,7 @@ class Host:
     def transaction(self, *packets, polls=400):
         """Send a token (and a DATA packet); (result, reply bytes). An intact
         DATA reply is ACKed by the chip within the turnaround time."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield from _exec(P.irq(F_DONE, clear=True))
         queue = []
         for pkt in packets:
@@ -450,7 +459,7 @@ class Host:
         yield P.cmd_write_tx(queue)
         yield from _exec(P.irq(F_GO))
         for _ in range(polls):
-            if (yield from _flags(P.SM0)) & (1 << F_DONE):
+            if (yield from _flags(self.s0, self.block)) & (1 << F_DONE):
                 break
         else:
             raise TimeoutError("USB transaction never finished")
@@ -465,44 +474,45 @@ class Host:
 class Device:
     """Chip as USB device (SM0; SM1 watches for bus reset)."""
 
-    def __init__(self, sm_hz):
-        self.sm_hz = sm_hz
+    def __init__(self, sm_hz, block=0):
+        self.sm_hz, self.block = sm_hz, block
+        self.s0, self.s1, self.sb = P.block_sms(block)
         self.addr = 0
         self.records = []
 
-    def setup(self, addr=0, pullup=True):
-        yield P.cmd_select(P.SM_BOTH)
+    def setup(self, addr=0, pullup=True, pins=True):
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_SM_RST | P.CTRL_FIFO_CLR)
-        yield from _line_setup(self.sm_hz)
-        yield P.cmd_select(P.SM0)
+        yield from _line_setup(self.sm_hz, self.block if pins else None)
+        yield P.cmd_select(self.s0)
         for t in P.cmd_crc(*P.CRC_USB16):
             yield t
         for t in P.cmd_crc(*P.CRC_USB5, setup_b=True):
             yield t
-        yield from _load(device_program(), P.SM0, base=1, txn=True)
-        yield P.cmd_select(P.SM1)
+        yield from _load(device_program(), self.s0, base=1, txn=True)
+        yield P.cmd_select(self.s1)
         yield P.cmd_smcfg(base=1, bank=0, txn=False)
-        yield P.cmd_select(P.SM_BOTH)
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_SM_RST)
-        yield P.cmd_select(P.SM1)
+        yield P.cmd_select(self.s1)
         yield from _exec(P.jmp(device_program().labels["reset_watch"] % P.IMEM_DEPTH))
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         dirs = DEV_IDLE_DIRS if pullup else DEV_NO_PULLUP_DIRS
         yield from _exec(P.set_(PINS, DEV_J), P.set_(PINDIRS, dirs))
         yield from self.set_address(addr)
         yield from _exec(P.irq(F_OUT_READY))
-        yield P.cmd_select(P.SM_BOTH)
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_RUN)
 
     def set_address(self, addr):
         self.addr = addr
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield from _exec(P.set_osr(rev(addr, 7)), P.mov(Y, OSR))
 
     def received(self):
         """The next accepted OUT / SETUP transaction: (token PID, endpoint, DATA
         packet), or None. Call accept() to take the next one."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         data = [rev(b) for b in (yield from _read_fifo())]
         while data:
             tok = None
@@ -517,28 +527,28 @@ class Device:
 
     def accept(self):
         """Allow the next OUT / SETUP DATA packet (until then: NAK)."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield from _exec(P.irq(F_OUT_READY))
 
     def arm(self, packet, ep=0):
         """Reply to the next IN on endpoint ep with packet (DATA, or a STALL
         handshake); resent until the host ACKs it."""
         hdr = rev(U.token(U.PID_IN, self.addr, ep)[2])
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield P.cmd_write_tx([hdr] + _packet(packet))
 
     def in_done(self):
         """The armed reply was ACKed (or nothing is armed)."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         return bool((yield P.cmd_status())[0] & P.ST_TX_EMPTY)
 
     def bus_reset(self):
         """True if the bus was reset since the last call (address goes back to 0)."""
-        yield P.cmd_select(P.SM1)
+        yield P.cmd_select(self.s1)
         events = yield from _read_fifo()
         if events:
             yield from self.set_address(0)
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         return bool(events)
 
 

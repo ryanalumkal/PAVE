@@ -45,7 +45,7 @@ STATE_REGS = ("x", "y", "isr", "osr")
 
 
 def sm(dut):
-    return dut.user_project.sm0
+    return dut.user_project.blk0.sm0
 
 
 def imem_depth(dut):
@@ -53,7 +53,7 @@ def imem_depth(dut):
 
 
 def imem(dut):
-    return dut.user_project.instruction_memory
+    return dut.user_project.blk0.instruction_memory
 
 
 def _int(handle):
@@ -81,7 +81,7 @@ def dut_state(dut):
         bc_last=_int(s.bc_last),
         crc=_int(s.crc),
         crc_feed=_int(s.crc_feed),
-        irq=_int(dut.user_project.irq),
+        irq=_int(dut.user_project.blk0.irq),
         bank=_int(s.bank),
         crc_sel=_int(s.crc_sel),
         link=_int(s.link),
@@ -120,7 +120,7 @@ class Scoreboard:
             problems.append(f"uio_out drives input pins: {int(self.dut.uio_out.value):#04x}")
         if problems:
             if os.environ.get("PIO_DEBUG_FIFO"):
-                f = self.dut.user_project.sm0.rx_fifo
+                f = self.dut.user_project.blk0.sm0.rx_fifo
                 problems.append("rtl rx wr=%s rd=%s wr_mark=%s; model rx wr=%d rd=%d wr_mark=%d txn=%d" % (
                     f.wr_ptr.value, f.rd_ptr.value, f.wr_mark.value, self.model.rx_fifo.wr,
                     self.model.rx_fifo.rd, self.model.rx_fifo.wr_mark, self.model.txn))

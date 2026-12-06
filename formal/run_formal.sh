@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prove each labelled property in pio_props.vh (one state machine, proved on
-# sm0 while sm1 runs alongside) and top_props.vh (top level) with Yosys' built-in SAT solver
+# block 0's sm0 while the other three run alongside), block_props.vh (block 0)
+# and top_props.vh (top level) with Yosys' built-in SAT solver
 # (BMC base case + k-induction, no external SMT solver needed).
 #
 # Usage: formal/run_formal.sh [path/to/project.v] [max_steps]
@@ -13,7 +14,7 @@ steps=${2:-20}
 build="$here/build"
 mkdir -p "$build"
 
-props=$(cat "$here/top_props.vh" "$here/pio_props.vh" | grep -oE '^\s*p_[a-z0-9_]+:' | tr -d ' :\r')
+props=$(cat "$here/top_props.vh" "$here/block_props.vh" "$here/pio_props.vh" | grep -oE '^\s*p_[a-z0-9_]+:' | tr -d ' :\r')
 pass=0
 fail=0
 unknown=0
@@ -28,7 +29,7 @@ for p in $props; do
     async2sync
     memory_map
     opt_clean
-    chformal -assert -remove t:\$assert n:$p n:sm0.$p %u %d
+    chformal -assert -remove t:\$assert n:$p n:blk0.$p n:blk0.sm0.$p %u %d
     sat -tempinduct -prove-asserts -set-init-zero -seq 1 -maxsteps $steps \
         -show-public -dump_vcd $build/$p.vcd
   " > /dev/null 2>&1

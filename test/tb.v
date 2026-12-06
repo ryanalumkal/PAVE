@@ -37,10 +37,10 @@ module tb ();
 `ifndef GL_TEST
   // FIFO observability for cocotb. The host side is driven over SPI on uio_in
   // (see spi_host.py). Internal nets don't exist in the gate-level netlist, so RTL only.
-  wire [7:0] tb_rx_data  = user_project.sm0.rx_rdata;
-  wire       tb_rx_empty = user_project.sm0.rx_empty;
-  wire       tb_tx_full  = user_project.sm0.tx_full;
-  wire       tb_tx_empty = user_project.sm0.tx_empty;
+  wire [7:0] tb_rx_data  = user_project.blk0.sm0.rx_rdata;
+  wire       tb_rx_empty = user_project.blk0.sm0.rx_empty;
+  wire       tb_tx_full  = user_project.blk0.sm0.tx_full;
+  wire       tb_tx_empty = user_project.blk0.sm0.tx_empty;
 `endif
 
 endmodule

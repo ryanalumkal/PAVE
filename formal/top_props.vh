@@ -7,7 +7,6 @@
   reg        f_live_q;   // f_live held at the last edge too
   reg [7:0]  f_ui_q1, f_ui_q2;   // ui_in one and two edges ago
   reg [3:0]  f_pad_q1, f_pad_q2; // pad inputs (uio_in[4:7]) one and two edges ago
-  reg [3:0]  f_irq, f_irq_set, f_irq_clr;
   // No async reset at or since the last clock edge
   wire       f_live = f_past_valid && f_rst_n_q && rst_n;
 
@@ -19,9 +18,6 @@
     f_ui_q2      <= f_ui_q1;
     f_pad_q1     <= pad_in;
     f_pad_q2     <= f_pad_q1;
-    f_irq        <= irq;
-    f_irq_set    <= irq_set0 | irq_set1;
-    f_irq_clr    <= irq_clr0 | irq_clr1;
   end
 
   // Pad mode of SM pin k (PINCFG) and the pad that carries it
@@ -68,19 +64,18 @@
     if (f_live && f_live_q)
       p_sync_two_cycles: assert (ui_sync == f_ui_q2 && pad_sync == f_pad_q2);
 
-    // ---- Pin mapping: each physical pin shows its owner's SM pin, rotated
-    //      by that state machine's pin base ----------------------------------
+    // ---- Pin mapping: each physical pin shows its owner's pin (the blocks
+    //      rotate each state machine's pins by its pin base: block_props) ----
     p_pin_map: assert (
-      uo_out[0] == (owner[0] ? out1[3'd0 - base1] : out0[3'd0 - base0]) &&
-      uo_out[3] == (owner[3] ? out1[3'd3 - base1] : out0[3'd3 - base0]) &&
-      uo_out[7] == (owner[7] ? out1[3'd7 - base1] : out0[3'd7 - base0]) &&
-      pins_oe[1] == (owner[1] ? oe1[3'd1 - base1] : oe0[3'd1 - base0]));
-    // ---- IRQ flags: a set wins over a clear; nothing else changes them ----
-    if (f_live && f_live_q)
-      p_irq_flags: assert (irq == ((f_irq & ~f_irq_clr) | f_irq_set));
+      uo_out[0] == ({owner_hi[0], owner_lo[0]} == 2'd0 ? out0[0] : {owner_hi[0], owner_lo[0]} == 2'd1 ? out1[0] :
+                    {owner_hi[0], owner_lo[0]} == 2'd2 ? out2[0] : out3[0]) &&
+      uo_out[5] == ({owner_hi[5], owner_lo[5]} == 2'd0 ? out0[5] : {owner_hi[5], owner_lo[5]} == 2'd1 ? out1[5] :
+                    {owner_hi[5], owner_lo[5]} == 2'd2 ? out2[5] : out3[5]) &&
+      pins_oe[2] == ({owner_hi[2], owner_lo[2]} == 2'd0 ? oe0[2] : {owner_hi[2], owner_lo[2]} == 2'd1 ? oe1[2] :
+                     {owner_hi[2], owner_lo[2]} == 2'd2 ? oe2[2] : oe3[2]));
     if (!rst_n)
       p_reset_syncs: assert (ui_sync == 8'h00 && pad_sync == 4'hF && pincfg == 8'h02);
     if (!rst_n)
-      p_reset_map: assert (owner == 8'h00 && base0 == 3'd0 && base1 == 3'd0 &&
-                           bank0 == 2'd0 && bank1 == 2'd1 && host_sel == 2'b01 && irq == 4'd0);
+      p_reset_map: assert (owner_lo == 8'h00 && owner_hi == 8'h00 && host_sel == 4'b0001 &&
+                           irq_b0 == 4'd0 && irq_b1 == 4'd0);
   end

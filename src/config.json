@@ -15,6 +15,10 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 60,
 
+  "//": "IMEM_LATCH: build the instruction memory from latches (see pio_block in project.v)",
+  "VERILOG_DEFINES": ["IMEM_LATCH"],
+  "LINTER_ERROR_ON_LATCH": 0,
+
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 20,

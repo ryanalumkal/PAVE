@@ -269,8 +269,8 @@ def parse(rx):
 # Driver: generators like usbpio's (run() / arun() there drive them)
 # ---------------------------------------------------------------------------
 
-def _flags():
-    return (yield P.cmd_irq_flags(P.SM0))[1]
+def _flags(mask, block):
+    return ((yield P.cmd_irq_flags(mask))[1] >> (4 * block)) & 15
 
 
 def _exec(*instrs):
@@ -279,41 +279,46 @@ def _exec(*instrs):
 
 
 class Can:
-    def __init__(self, sm_hz, bitrate=500_000):
+    def __init__(self, sm_hz, bitrate=500_000, block=0):
         self.div, self.cpb = timing(sm_hz, bitrate)
+        self.block = block
+        self.s0, self.s1, self.sb = P.block_sms(block)
 
-    def setup(self, pad=True):
-        """Load and start both state machines. pad: the bus is the open-drain
-        pad uio[7]; otherwise a transceiver on uo_out[0] (TXD) / ui_in[0] (RXD)."""
-        yield P.cmd_select(P.SM_BOTH)
+    def setup(self, pad=True, pins=True):
+        """Load and start the block's two state machines. pad: the bus is the
+        open-drain pad uio[7]; otherwise a transceiver on uo_out[0] (TXD) /
+        ui_in[0] (RXD). pins: also set PINCFG and give pin 0 to this block's
+        first state machine (OWNER); False if the caller sets them up itself."""
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_SM_RST | P.CTRL_FIFO_CLR)
-        yield P.cmd_pincfg(P.PAD_OD if pad else P.PAD_OFF)
-        yield P.cmd_owner(0x00)
+        if pins:
+            yield P.cmd_pincfg(P.PAD_OD if pad else P.PAD_OFF)
+            yield P.cmd_owner(*P.owner_masks({0: 2 * self.block}))
         yield P.cmd_clkdiv(self.div)
         yield P.cmd_linecfg(pin=0, idle=1, stuff=5, stuff_ones=False)
         yield P.cmd_bitclk(self.cpb, resync_pin=0)
-        yield P.cmd_select(P.SM1)
+        yield P.cmd_select(self.s1)
         for t in P.cmd_crc(*P.CRC_CAN15):
             yield t
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         banks = program(self.cpb).assemble()
         for b in sorted(banks):
             yield P.cmd_smcfg(bank=b)
             yield P.cmd_write_imem(0, banks[b])
         yield P.cmd_smcfg(bank=0, txn=True)
-        yield P.cmd_select(P.SM1)
+        yield P.cmd_select(self.s1)
         yield P.cmd_smcfg(bank=1, txn=True)
-        yield P.cmd_select(P.SM_BOTH)
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_SM_RST)
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         yield from _exec(P.set_(PINS, 1), P.set_(PINDIRS, 1))   # recessive
-        yield P.cmd_select(P.SM_BOTH)
+        yield P.cmd_select(self.sb)
         yield P.cmd_ctrl(P.CTRL_RUN)
 
     def queue(self, ident, data=(), rtr=False, dlc=None):
         """Queue one frame; False if the previous one isn't done yet."""
-        yield P.cmd_select(P.SM0)
-        if (yield from _flags()) & (1 << F_GO):
+        yield P.cmd_select(self.s0)
+        if (yield from _flags(self.s0, self.block)) & (1 << F_GO):
             return False
         yield P.cmd_write_tx(tx_bytes(frame_bits(ident, data, rtr, dlc)))
         yield from _exec(P.irq(F_GO))
@@ -322,7 +327,7 @@ class Can:
     def result(self):
         """None while the frame is going out (or waiting for the bus), then
         True if it was ACKed."""
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         st = (yield P.cmd_status())[0]
         if st & P.ST_RX_EMPTY:
             return None
@@ -343,12 +348,12 @@ class Can:
 
     def received(self, limit=64):
         """Frames received since the last call: [(ident, data, rtr)]."""
-        yield P.cmd_select(P.SM1)
+        yield P.cmd_select(self.s1)
         rx = []
         for _ in range(limit):
             st = (yield P.cmd_status())[0]
             if st & P.ST_RX_EMPTY:
                 break
             rx += (yield P.cmd_read_rx(1))[1:]
-        yield P.cmd_select(P.SM0)
+        yield P.cmd_select(self.s0)
         return parse(rx)

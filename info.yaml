@@ -47,10 +47,10 @@ pinout:
   uio[1]: "MOSI"
   uio[2]: "MISO"
   uio[3]: "SCK"
-  uio[4]: "TX_FULL"
-  uio[5]: "RX_NOT_EMPTY"
-  uio[6]: "RUNNING"
-  uio[7]: "PIN0_OD: I2C SDA (open drain)"
+  uio[4]: "TX_FULL / pin 3 pad (USB pull-up)"
+  uio[5]: "RX_NOT_EMPTY / pin 2 pad (USB D-)"
+  uio[6]: "RUNNING / pin 1 pad (USB D+)"
+  uio[7]: "SM pin 0 pad: I2C SDA (open drain by default)"
 
 # Do not change!
 yaml_version: 6

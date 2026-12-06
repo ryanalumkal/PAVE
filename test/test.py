@@ -151,7 +151,7 @@ def halt(address):
 
 
 def sm(dut):
-    return dut.user_project
+    return dut.user_project.sm0
 
 
 async def start_clock(dut):
@@ -177,7 +177,7 @@ async def load_program(dut, program):
         words[i] = word
     await spi_write_imem(dut, 0, words)
 
-    sm(dut).spi.running.value = 1
+    sm(dut).running.value = 1
     # First edge after running goes high executes instruction 0
     await ClockCycles(dut.clk, 2)
 

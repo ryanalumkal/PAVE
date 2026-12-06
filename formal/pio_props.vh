@@ -1,5 +1,6 @@
-// Formal properties for tt_um_ryanalumkal.
-// Included inside the module body by src/project.v under `ifdef FORMAL.
+// Formal properties of one state machine (module pio_sm).
+// Included inside pio_sm by src/project.v under `ifdef FORMAL; run_formal.sh
+// proves them on sm0 while sm1 runs alongside, anything it likes.
 // Under FORMAL the IMEM write port is driven by the solver (see project.v), so
 // any word can be written to any address on any cycle. Every property must
 // therefore hold for ANY program, even one rewritten while running.
@@ -22,11 +23,24 @@
   reg [4:0]  f_pc;
   reg [7:0]  f_x, f_y, f_isr, f_osr, f_pins_out, f_pins_oe;
   reg        f_wait_cond;
+  reg        f_bc_pending;
+  reg [31:0] f_crc, f_crc_init;
+  reg [15:0] f_crc_init_b;
+  reg        f_crc_touch;  // SET CRC or a fed IN/OUT PINS at the last edge
+  reg        f_lc_tx;
+  reg [7:0]  f_lc_keep;    // pins an encoded OUT PINS must not touch
+  reg        f_lc_idle;
+  reg [3:0]  f_irq;
+  reg        f_lc_stuffw;  // a stuffed TX bit went onto the coded pins at the last edge
+  reg [7:0]  f_lc_stuff_pins; // the coded pins' values it wrote (lc_pins_out)
+  reg [15:0] f_bitdiv;
   reg [7:0]  f_sm_in;
+  reg        f_execd;    // the instruction at the last edge came from EXEC
+  reg [1:0]  f_bank;
+  reg        f_host_bank;  // SMCFG set the bank at the last edge
+  reg [6:0]  f_link;
   reg [3:0]  f_count;
   reg        f_live_q;   // f_live held at the last edge too
-  reg [7:0]  f_ui_q1, f_ui_q2;   // ui_in one and two edges ago
-  reg        f_sda_q1, f_sda_q2; // uio_in[7] one and two edges ago
 
   always @(posedge clk) begin
     f_past_valid <= 1'b1;
@@ -45,13 +59,25 @@
     f_pins_out   <= pins_out;
     f_pins_oe    <= pins_oe;
     f_wait_cond  <= wait_cond;
-    f_sm_in      <= sm_in;
+    f_bc_pending <= bc_pending;
+    f_crc        <= crc;
+    f_crc_init   <= crc_init;
+    f_crc_init_b <= crc_init_b;
+    f_crc_touch  <= set_crc || crc_out || crc_in;
+    f_lc_tx      <= lc_tx;
+    f_lc_keep    <= ~lc_pin_mask & ~lc_diff_mask;
+    f_lc_idle    <= lc_idle;
+    f_irq        <= irq;
+    f_lc_stuffw  <= lc_strobe && lc_tx_stuff;
+    f_lc_stuff_pins <= lc_pins_out;
+    f_bitdiv     <= bitdiv;
+    f_sm_in      <= in_pins;   // what JMP PIN sees (the decoded view while receiving)
+    f_execd      <= exec_pending;
+    f_bank       <= bank;
+    f_host_bank  <= host_bank;
+    f_link       <= link;
     f_count      <= in_count;
     f_live_q     <= f_live;
-    f_ui_q1      <= ui_in;
-    f_ui_q2      <= f_ui_q1;
-    f_sda_q1     <= uio_in[7];
-    f_sda_q2     <= f_sda_q1;
   end
 
   wire [2:0] f_op   = f_instr[15:13];
@@ -63,30 +89,34 @@
   wire [2:0] f_delay    = f_instr[10:8];
   // pins_out with the side-set pin masked off when the last instruction side-set it
   wire [7:0] f_side_mask = f_side_en ? 8'hFD : 8'hFF;
+  // pins_out with the coded pins masked off when a stuffed bit went out
+  wire [7:0] f_stuff_mask = f_lc_stuffw ? f_lc_keep : 8'hFF;
   // No async reset at or since the last clock edge
   wire       f_live = f_past_valid && f_rst_n_q && rst_n;
   // The last clock edge executed f_instr
   wire       f_step = f_live && f_exec;
+  // The PC after f_instr if it didn't jump (an EXEC leaves it alone)
+  wire [4:0] f_next = f_execd ? f_pc : f_pc + 5'd1;
 
   always @(*) begin
-    // ---- Pins / host interface -------------------------------------------
-    p_uio_oe_host_fixed: assert (uio_oe[6:0] == 7'b111_0100);
-    p_uio_out_only_on_outputs: assert ((uio_out & ~uio_oe) == 8'h00);
-    // uio[7] is open drain: it only ever drives 0, and only when PINDIRS[0]
-    // is set and pin 0 is written low
-    p_od_drives_low_only: assert (uio_out[7] == 1'b0);
-    p_od_enable: assert (uio_oe[7] == (pins_oe[0] && !pins_out[0]));
-    // pin 0 reads the line it drives while open drain, ui_in[0] otherwise
-    // (both through the input synchronizer)
-    p_od_readback: assert (sm_in[0] == (pins_oe[0] ? sda_sync : ui_sync[0]) &&
-                           sm_in[7:1] == ui_sync[7:1]);
-    // the synchronizer delays every input by exactly 2 clock edges
-    if (f_live && f_live_q)
-      p_sync_two_cycles: assert (ui_sync == f_ui_q2 && sda_sync == f_sda_q2);
+    // ---- Clock divider: outside a CTRL step, instructions issue only on a tick
+    if (issue && !sm_step && !exec_pending)
+      p_clkdiv_gates_issue: assert (running && div_cnt >= clkdiv);
+    if (!rst_n)
+      p_reset_clkdiv: assert (div_cnt == 16'd0 && clkdiv == 16'd0);
 
     // ---- Reset -----------------------------------------------------------
+    // ---- CRC: changes only on SET CRC or a fed IN/OUT PINS ------------------
+    if (f_live && !f_sm_rst && !f_crc_touch)
+      p_crc_holds: assert (crc == f_crc);
     if (!rst_n)
-      p_reset_syncs: assert (ui_sync == 8'h00 && sda_sync == 1'b1);
+      p_reset_line: assert (!lc_rx && !lc_tx && !lc_err && linecfg == 12'd0);
+    if (!rst_n)
+      p_reset_crc: assert (crc == 32'd0 && crc_feed == 2'b00 && crc_poly == 32'd0 &&
+                           crc_init == 32'd0 && crc_check == 32'd0);
+    if (!rst_n)
+      p_reset_bitclk: assert (bc_phase == 16'd0 && !bc_pending && bitdiv == 16'd40 &&
+                              bitcfg == 4'd0);
     if (!rst_n)
       p_reset_clears_state: assert (pc == 0 && x == 0 && y == 0 && isr == 0 && osr == 0 &&
                                     pins_out == PINS_RESET && pins_oe == 0);
@@ -96,10 +126,16 @@
       p_sm_rst_clears_state: assert (pc == 0 && x == 0 && y == 0 && isr == 0 && osr == 0 &&
                                      pins_out == PINS_RESET && pins_oe == 0);
 
-    // ---- A halted or delaying SM holds all of its state ----------------------
+    // ---- A stuffed TX bit always reaches the coded pins (it wins over the
+    //      program's own writes in that cycle) and touches nothing else on its own
+    if (f_live && !f_sm_rst && f_lc_stuffw)
+      p_line_stuff_drives: assert ((pins_out & ~f_lc_keep) == (f_lc_stuff_pins & ~f_lc_keep));
+
+    // ---- A halted or delaying SM holds all of its state (but a stuffed bit) --
     if (f_live && !f_exec && !f_sm_rst)
       p_halted_holds: assert (pc == f_pc && x == f_x && y == f_y && isr == f_isr &&
-                              osr == f_osr && pins_out == f_pins_out && pins_oe == f_pins_oe);
+                              osr == f_osr && pins_oe == f_pins_oe &&
+                              (pins_out & f_stuff_mask) == (f_pins_out & f_stuff_mask));
 
     // ---- Delay: counts down one per running cycle, loaded when an
     //      instruction completes, untouched by a stalled one ------------------
@@ -114,20 +150,55 @@
 
     if (f_step) begin
       // ---- Delay/side-set ------------------------------------------------------
-      p_delay_loaded: assert (delay_cnt == (f_stall ? 3'd0 : f_delay));
-      if (f_side_en)
+      // (SET OSR's delay field is its immediate: no delay)
+      p_delay_loaded: assert (delay_cnt == ((f_stall || (f_op == F_SET && f_sel == 3'd7)) ? 3'd0 : f_delay));
+      if (f_side_en && f_stuff_mask[1])
         p_side_set_drives_pin1: assert (pins_out[1] == f_side_val);
       // ---- Progress: everything except JMP/WAIT/PUSH/PULL and writes to PC
       //      advances by one (IRQ included: it is a no-op) --------------------
-      if (f_op != F_JMP && f_op != F_WAIT && f_op != F_PUSHPULL &&
+      if (f_op != F_JMP && f_op != F_WAIT && f_op != F_PUSHPULL && !(f_op == 3'd6 && f_instr[7]) &&
           !((f_op == F_OUT || f_op == F_MOV) && f_sel == F_DEST_PC))
-        p_pc_advances: assert (pc == f_pc + 5'd1);
+        p_pc_advances: assert (pc == f_next);
 
       // ---- WAIT stalls without side effects ---------------------------------
       if (f_op == F_WAIT && !f_wait_cond)
         p_wait_stalls: assert (pc == f_pc && x == f_x && y == f_y && isr == f_isr &&
                                osr == f_osr && pins_oe == f_pins_oe &&
-                               (pins_out & f_side_mask) == (f_pins_out & f_side_mask));
+                               (pins_out & f_side_mask & f_stuff_mask) ==
+                               (f_pins_out & f_side_mask & f_stuff_mask));
+
+      // ---- WAIT BIT: WAIT 1 BIT completes exactly when a strobe was held;
+      //      WAIT 0 BIT never stalls, drops the held strobe and restarts the
+      //      bit clock half a period from the next strobe ------------------------
+      if (f_op == F_WAIT && f_sel[1:0] == 2'b01)
+        p_wait_bit: assert (pc == ((!f_sel[2] || f_bc_pending) ? f_next : f_pc));
+      if (f_op == F_WAIT && f_sel[1:0] == 2'b01 && !f_sel[2])
+        p_wait_bit_realign: assert (!bc_pending && bc_phase == {1'b0, f_bitdiv[15:1]});
+
+      // ---- IRQ: IRQ SET n leaves flag n set (a set wins over any clear);
+      //      WAIT pol IRQ n completes exactly when flag n was pol --------------
+      if (f_op == 3'd6 && !f_instr[7] && !f_instr[6])
+        p_irq_set: assert (irq[f_instr[1:0]]);
+      // ---- CALL / RET (IRQ encodings with bit 7 set) -------------------------
+      if (f_op == 3'd6 && f_instr[7] && !f_instr[6] && !f_host_bank)
+        p_call: assert (pc == f_instr[4:0] && bank == f_bank && link == {f_bank, f_next});
+      if (f_op == 3'd6 && f_instr[7] && f_instr[6] && !f_host_bank)
+        p_ret: assert ({bank, pc} == f_link);
+      if (f_op == F_WAIT && f_sel[1:0] == 2'b10)
+        p_wait_irq: assert (pc == ((f_irq[f_instr[1:0]] == f_sel[2]) ? f_next : f_pc));
+
+      // ---- CRC: SET CRC with bit 0 restarts it from the start value ---------
+      if (f_op == F_SET && f_sel == 3'd3 && f_instr[0])
+        p_crc_restart: assert (crc == (f_instr[4] ? {f_crc_init_b, 16'd0} : f_crc_init));
+
+      // ---- Line coder: SET LINE with bit 2 restarts it at the idle level;
+      //      an encoded OUT PINS changes only the coded pin and its complement
+      //      (and the side-set pin, if the instruction side-sets) -------------
+      if (f_op == F_SET && f_sel == 3'd5 && f_instr[2])
+        p_line_restart: assert (lc_tx_lvl == f_lc_idle && lc_rx_prev == f_lc_idle &&
+                                lc_tx_run == 3'd0 && lc_rx_run == 3'd0 && !lc_err);
+      if (f_op == F_OUT && f_sel == F_DEST_PINS && f_lc_tx)
+        p_line_out_coded_pins_only: assert (((pins_out ^ f_pins_out) & f_lc_keep & f_side_mask) == 8'd0);
 
       // ---- Shift registers --------------------------------------------------
       if (f_op == F_OUT)
@@ -137,7 +208,7 @@
 
       // ---- JMP PIN0 / PIN1 jump exactly when that (synchronized) pin is high
       if (f_op == F_JMP && f_sel[2:1] == 2'b11)
-        p_jmp_pin: assert (pc == (f_sm_in[f_sel[0]] ? f_instr[4:0] : f_pc + 5'd1));
+        p_jmp_pin: assert (pc == (f_sm_in[f_sel[0]] ? f_instr[4:0] : f_next));
 
       // ---- JMP X--/Y-- never underflow (documents a deviation from RP2040) --
       if (f_op == F_JMP && f_sel == 3'd2)
@@ -147,7 +218,7 @@
 
       // ---- SET PINS zero-extends, so uo_out[7:5] are cleared ----------------
       if (f_op == F_SET && f_sel == F_DEST_PINS)
-        p_set_pins_5bit: assert (uo_out[7:5] == 3'b000);
+        p_set_pins_5bit: assert ((pins_out[7:5] & f_stuff_mask[7:5]) == 3'b000);
 
       // ---- Frame conditions: who may write each register --------------------
       if (x != f_x)
@@ -156,7 +227,7 @@
       if (y != f_y)
         p_y_writers: assert (((f_op == F_SET || f_op == F_OUT || f_op == F_MOV) && f_sel == F_DEST_Y) ||
                              (f_op == F_JMP && f_sel == 3'd4));
-      if ((pins_out & f_side_mask) != (f_pins_out & f_side_mask))
+      if ((pins_out & f_side_mask & f_stuff_mask) != (f_pins_out & f_side_mask & f_stuff_mask))
         p_pins_out_writers: assert ((f_op == F_SET || f_op == F_OUT || f_op == F_MOV) &&
                                     f_sel == F_DEST_PINS);
       if (pins_oe != f_pins_oe)
@@ -165,6 +236,7 @@
         p_isr_writers: assert (f_op == F_IN || f_push ||
                                ((f_op == F_OUT || f_op == F_MOV) && f_sel == F_DEST_ISR));
       if (osr != f_osr)
-        p_osr_writers: assert (f_op == F_OUT || f_pull || (f_op == F_MOV && f_sel == F_DEST_OSR));
+        p_osr_writers: assert (f_op == F_OUT || f_pull || (f_op == F_MOV && f_sel == F_DEST_OSR) ||
+                               (f_op == F_SET && f_sel == 3'd7));
     end
   end

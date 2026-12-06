@@ -9,29 +9,35 @@ You can also include images in this folder and reference them in the markdown. E
 
 ## How it works
 
-This project is a small programmable I/O state machine inspired by the RP2040 PIO block. A host loads a short
-program into it over SPI, and the program then drives the GPIO pins to emulate a serial protocol. Ready-made
-programs for UART, SPI (controller and target) and I2C (controller and target) are described below.
+This project is a pair of small programmable I/O state machines inspired by the RP2040 PIO block. A host loads
+short programs into them over SPI, and the programs then drive the GPIO pins to emulate serial protocols.
+Ready-made programs for UART, SPI (controller and target), I2C (controller and target) and low-speed USB (host
+and device) are described below. The two state machines can run two protocols at once, or share one, such as
+a receiver and a transmitter on the same bus (see [Two state machines](#two-state-machines)).
 
-The state machine has:
+The chip has a 128-word × 16-bit instruction memory in four banks of 32 words. A state machine starts in its
+home bank and can far jump into the others, so one program can be up to 128 words. The programs survive
+`rst_n`. Each state machine has:
 
-- A 32-word × 16-bit instruction memory. The program survives `rst_n`.
 - 8-bit `X` and `Y` scratch registers.
 - An 8-bit input shift register (ISR) and output shift register (OSR).
-- A 4-entry TX FIFO (host → state machine, read with `PULL`) and a 4-entry RX FIFO (state machine → host, written with `PUSH`).
+- A 16-entry TX FIFO (host → state machine, read with `PULL`) and a 16-entry RX FIFO (state machine → host, written with `PUSH`).
 
 Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]` arguments.
 
 | Opcode | Instruction | Summary |
 |--------|-------------|---------|
-| `000`  | `JMP`       | Jump always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y`, `PIN0` (pin 0 high), `PIN1` (pin 1 high) |
-| `001`  | `WAIT`      | Stall until pin `index` matches the polarity |
+| `000`  | `JMP`       | Jump (within the bank) always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y`, `PIN0` (pin 0 high), `PIN1` (pin 1 high). While the line coder receives, `PIN0`/`PIN1` see what `IN PINS` sees |
+| `001`  | `WAIT`      | Source `00` (GPIO): stall until pin `index` matches the polarity. Source `01` (BIT): wait for the bit clock, see [Bit clock](#bit-clock). Source `10` (IRQ): stall until IRQ flag `index[1:0]` matches the polarity |
 | `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / ISR / OSR into the ISR |
-| `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR |
+| `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR. `OUT PC` with 6 or more bits is a far jump |
 | `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags) |
-| `101`  | `MOV`       | Copy a source to a destination, optionally inverted or bit-reversed |
-| `110`  | `IRQ`       | Not implemented: executes as a no-op and advances the PC |
-| `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS |
+| `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump |
+| `110`  | `IRQ`       | Set IRQ flag `index[1:0]`, or clear it when bit 6 is set. With bit 7 set: `CALL` / `RET` |
+| `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS, control the CRC unit (`SET CRC`), the line coder (`SET LINE`) or the FIFOs (`SET FIFO`), or load OSR with an 8-bit constant |
+
+See [Program flow, constants and status](#program-flow-constants-and-status) for the instructions that go
+beyond RP2040's.
 
 ### Delay and side-set
 
@@ -46,31 +52,225 @@ Bits `[12:8]` of every instruction are `{side_en, side_val, delay[2:0]}`:
 This is how the protocol programs keep their bit timing in so few words. For example,
 `OUT PINS, 1 side 0 [4]` puts a data bit out with the clock low and holds it for 5 cycles.
 
+### Program flow, constants and status
+
+These additions let one program make decisions fast enough for a protocol like USB, which has to reply within
+a few microseconds. They have no RP2040 equivalent unless noted.
+
+- **Far jumps.** `JMP` addresses are 5 bits, so they stay in the current bank. `MOV PC, src` jumps to
+  `{bank, pc} = src[6:0]`, and `OUT PC, n` with `n` ≥ 6 does the same from the OSR, so a program can use all
+  four banks. `MOV PC, ::X` after `SET X, v` reaches word 0, 8, 16 or 24 of any bank without touching OSR
+  (`pioemu.Asm.far()` does this). `MOV PC, NULL` goes to word 0 of bank 0.
+- **Subroutines.** `CALL addr` (`IRQ` with bit 7 set, bit 6 clear) saves the address of the next instruction,
+  bank included, and jumps to `addr` in the current bank. `RET` (bits 7 and 6 set) jumps back. There is one
+  link register, so subroutines can't call others.
+- **8-bit constants.** `SET OSR, imm8` (SET destination 7) loads OSR with all 8 bits: the delay field holds the
+  top 3, so it has no delay. `MOV OSR, src` also leaves OSR full, so the next `PULL IfE` doesn't refill it.
+- **Status bits.** `MOV dst, ?src` (MOV op `11`) writes 0 or 1. Sources: 0-3 the IRQ flags, 4 TX FIFO empty, 5 RX
+  FIFO full, 6 OSR empty, 7 ISR equal to OSR. A program can then branch with `JMP !X`. This is like RP2040's
+  `MOV STATUS`, with more sources.
+- **FIFO transactions.** With SMCFG's transaction bit set, the FIFOs hold whole frames:
+
+  | `SET FIFO, v` (SET destination 6) | Effect |
+  |---|---|
+  | `v[0]` RX commit | The bytes pushed since the last commit become visible to the host |
+  | `v[1]` RX discard | Drop the bytes pushed since the last commit (a frame with a bad CRC, or not for us) |
+  | `v[2]` TX commit | Free the bytes pulled since the last commit |
+  | `v[3]` TX rewind | Pull the bytes since the last commit again (resend a frame that wasn't acknowledged) |
+  | `v[4]` TX flush | Drop everything queued, with transactions on or off |
+
+  Uncommitted RX bytes are hidden from READ_RX and STATUS. TX bytes pulled but not committed still take up
+  room, so the host can't overwrite them, and STATUS shows `TX_EMPTY` only once nothing is unread or held.
+- **EXEC.** The host's EXEC command runs one instruction on a state machine, next, even while it is halted,
+  without advancing its PC. The host uses it to set registers and IRQ flags, or to start a program at any
+  address. RP2040 has the same feature (`SMx_INSTR`).
+
+### Bit clock
+
+The bit clock lets a program run at any bit rate, including fractions of a cycle, and follow a sender whose
+clock is a few percent off. RP2040 PIO has no equivalent; there the bit rate comes from the instruction timing
+and the clock divider.
+
+- **Period.** The bit clock strobes once per bit: every `BITDIV / 4` state machine cycles. The host sets
+  `BITDIV` with BITCLK, in quarter cycles. 150, for example, is 37.5 cycles per bit.
+- **Clock recovery.** With resync on, every transition of the chosen pin restarts the period half-way, so the
+  next strobe falls in the middle of the bit that just started.
+- **`WAIT 1 BIT`** stalls until a strobe, then continues. A strobe is held until a `WAIT 1 BIT` uses it, so a
+  loop that is busy when the strobe comes doesn't miss it.
+- **`WAIT 0 BIT`** restarts the period half-way and drops any held strobe. It never stalls. Use it at the start of
+  a frame, such as straight after a start-bit edge, so the first strobe falls in the middle of the first bit.
+
+The bit clock counts state machine cycles, so CLKDIV slows it too, and a CTRL step advances it by one cycle. A
+CTRL state machine reset restarts it. `UART_RX_BITCLK` below is an 8N1 receiver built on it.
+
+### CRC unit
+
+The CRC unit checks or generates a frame's CRC as its bits go by, which a 32-word program has no room or time
+to do itself. Any CRC up to 32 bits works:
+
+| Preset in `pioemu.py` | CRC |
+|---|---|
+| `CRC_USB5` | USB token CRC5 |
+| `CRC_USB16` | USB data CRC16 |
+| `CRC_CAN15` | CAN CRC15 |
+| `CRC_ETH32` | Ethernet CRC32 |
+| `CRC_SMBUS8` | SMBus PEC (CRC8) |
+
+The host sets the polynomial, start value and check value with the CRC command (`cmd_crc()`), and the program
+does the rest:
+
+- **Feeding.** While enabled, every bit an `OUT PINS` shifts out goes into the CRC, LSB first (wire order). So
+  does every bit an `IN PINS` shifts in, in arrival order.
+- **`SET CRC, v`** (SET destination 3):
+
+  | Bit | Effect |
+  |---|---|
+  | `v[0]` | Restart from the start value |
+  | `v[1]` | Take `OUT PINS` bits |
+  | `v[2]` | Take `IN PINS` bits |
+  | `v[3]` | Shift the CRC up a byte, to read out the next one |
+
+  Every `SET CRC` sets both feed bits, so `SET CRC, 0` stops feeding.
+- **`MOV dst, CRC_OK`** (source 4) gives 1 if the CRC equals the check value and 0 otherwise. After a whole frame
+  including its CRC, that means the frame is good, so a program can branch on it straight away
+  (`MOV X, CRC_OK` then `JMP !X`).
+- **`MOV dst, CRC`** (source 5) gives the CRC's top byte, for a program that sends its own CRC.
+
+The register is MSB-aligned to 32 bits, which is why one unit handles every width: `cmd_crc()` shifts the
+values up for you. Always send all 4 bytes of each value.
+
+Each state machine has a second setup, B, up to 16 bits wide (CRC command `0xA4`-`0xA6`; `cmd_crc(...,
+setup_b=True)`). `SET CRC` with bit 4 set restarts the CRC with setup B instead. USB needs both: CRC5 on tokens
+and CRC16 on data.
+
+### Line coder
+
+Many protocols don't put their data bits on the wire as they are. USB and HDLC use NRZI and insert a 0 after a
+run of 1s. CAN inserts the opposite bit after a run of 5 equal bits. Doing that in software takes more words
+and cycles than the bit itself, so the line coder does it between the program and one pin. It works on bit
+clock strobes, so set up the [Bit clock](#bit-clock) first.
+
+The host sets it with LINECFG (`0xB0`, then 2 bytes; `cmd_linecfg()` builds them). Only `rst_n` resets it.
+
+| Bits | Field | Meaning |
+|---|---|---|
+| `[2:0]` | pin | The coded state machine pin |
+| `[3]` | diff | Pin + 1 carries the complement (USB D+/D-) |
+| `[4]` | NRZI | A 0 is a transition and a 1 is no change |
+| `[5]` | idle | The line level before the first bit, for NRZI |
+| `[6]` | stuff | Bit stuffing on |
+| `[10:8]` | N | Stuff after a run of N bits (1–7) |
+| `[11]` | ones | Runs of 1s only, stuffing a 0 (USB, HDLC); otherwise runs of either value, stuffing the opposite bit (CAN) |
+
+The program switches it on and off with **`SET LINE, v`** (SET destination 5):
+
+| Bit | Effect |
+|---|---|
+| `v[0]` | Receive |
+| `v[1]` | Transmit |
+| `v[2]` | Restart: line level back to idle, runs to 0, stuffing error cleared |
+
+Every `SET LINE` sets both enable bits, so `SET LINE, 0` switches the coder off.
+
+- **Receiving.** At each strobe the coder samples the pin, decodes NRZI and drops stuffed bits. `IN PINS` then
+  reads the decoded bit in place of the coded pin. A stuffed bit takes a strobe of its own that the program
+  never sees, so the next `WAIT 1 BIT` simply lasts one bit longer. A stuffed bit of the wrong value sets a
+  stuffing error, which makes `CRC_OK` read 0 until the next restart.
+- **Transmitting.** `OUT PINS` puts `OSR[0]` on the coded pin, NRZI-encoded, and its complement on pin + 1 with
+  diff. It changes no other pin, so use `OUT PINS, 1`. After N bits in a run, the next strobe sends the stuffed
+  bit by itself, even in the middle of a `WAIT` or a delay. A program that sends one bit per `WAIT 1 BIT` keeps
+  the right timing without knowing about the stuffed bit.
+- While transmitting, the bit clock doesn't re-align on edges, so the chip's own transitions don't move it.
+- `SET LINE` with the restart bit also re-aligns the bit clock to that moment, like `WAIT 0 BIT`.
+- While receiving a differential line, `IN PINS` and `JMP PIN` read the complement pin as 1 while both pins
+  are equal, so a program sees USB's end of packet (SE0) with `JMP PIN1`.
+- With the CRC unit feeding, it takes the data bits only, not the stuffed bits.
+
+For low-speed USB with D+ on pin 0 and D- on pin 1 (J is D+ low): `cmd_linecfg(pin=0, diff=True, nrzi=True,
+idle=0, stuff=6)`. `SET LINE` doesn't produce SYNC or EOP: the program sends SYNC as data bits and drives the
+SE0 of EOP itself with `SET PINS`.
+
+### Two state machines
+
+SM0 and SM1 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder and CRC unit,
+and the host sets each one up separately with SELECT. They share the pins, the instruction memory and four IRQ
+flags.
+
+- **Programs.** The instruction memory holds 128 words in four banks. SM0 starts in bank 0 and SM1 in bank 1 by
+  default (their home banks, set with SMCFG). A program of up to 32 words stays in its bank; a longer one far
+  jumps between banks. SMCFG can point both state machines at the same bank, so two copies of one protocol need
+  the program loaded only once.
+- **Pins.** Programs use state machine pins 0-7, and the pin base in SMCFG says where those are: state machine
+  pin `i` is physical pin `(i + base) mod 8`, for inputs and outputs alike. With base 4, a program written for
+  pins 0-2 uses `ui_in[6:4]` and `uo_out[6:4]`, and its side-set pin 1 is physical pin 5. OWNER chooses which
+  state machine drives each physical pin (including its pad and PINDIRS bit); both read every pin.
+- **IRQ flags.** `IRQ SET n` and `IRQ CLEAR n` (`n` = 0-3) set and clear a flag that both state machines and
+  the host see (the host reads them after a SELECT command, and sets them with EXEC).
+  `WAIT 1 IRQ n` waits for flag `n` and clears it as it continues, so each `IRQ SET` releases one waiter.
+  `WAIT 0 IRQ n` waits until the flag is clear, so a state machine can raise a flag and then wait until the
+  other has taken it. A set wins over a clear in the same cycle. Unlike RP2040, the IRQ instruction's wait bit is
+  ignored: follow `IRQ SET n` with `WAIT 0 IRQ n` instead.
+
+For example, two UARTs, the second on pins 4-5:
+
+```python
+import pioemu as P
+send(P.cmd_write_imem(0, P.padded(P.UART_TX)))   # SM0 is selected after reset
+send(P.cmd_select(P.SM1))
+send(P.cmd_write_imem(0, P.padded(P.UART_TX)))   # SM1's bank
+send(P.cmd_smcfg(base=4, bank=1))
+send(P.cmd_owner(0xF0))                          # SM1 drives pins 4-7
+send(P.cmd_select(P.SM_BOTH))
+send(P.cmd_ctrl(P.CTRL_RUN))                     # both start on the same clock
+```
+
+The status outputs on `uio[6:4]` are SM0's.
+
 ### Pins
 
-`ui_in` is the state machine's input pins (`WAIT`, `IN`, `MOV`). `uo_out` is its output pins (`SET`, `OUT`, `MOV`).
-`SET PINS` zero-extends its 5-bit immediate, so it also clears `uo_out[7:5]`. Use `OUT PINS` or `MOV PINS` to drive
+`ui_in` is the input pins (`WAIT`, `IN`, `MOV`). `uo_out` is the output pins (`SET`, `OUT`, `MOV`). This section
+uses state machine pin numbers with pin base 0, the default; see [Two state machines](#two-state-machines) for
+other bases. `SET PINS` zero-extends its 5-bit immediate, so it also clears `uo_out[7:5]`. Use `OUT PINS` or `MOV PINS` to drive
 the upper pins.
 
-`uo_out` is always driven, because Tiny Tapeout's dedicated outputs have no output enable. For a line that has
-to both transmit and receive, such as I2C SDA or a single-wire UART, pin 0 can also be an open-drain pin on
-`uio[7]`:
+`uo_out` is always driven, because Tiny Tapeout's dedicated outputs have no output enable. For lines that have
+to both transmit and receive, state machine pins 0-3 can each also use a bidirectional pad:
 
-- Set `PINDIRS[0]` (`SET PINDIRS 1`, or `OUT PINDIRS`) to turn it on. Bits 7:1 of PINDIRS have no effect.
-- Writing pin 0 = 0 pulls `uio[7]` low. Writing pin 0 = 1 releases it, and an external pull-up takes it high.
-  `uio[7]` never drives high.
-- While `PINDIRS[0]` is set, reading pin 0 (`WAIT`, `IN PINS`, `MOV ... PINS`) returns the level of the `uio[7]`
-  line instead of `ui_in[0]`. The program sees the bus as it really is, including another device pulling it low.
-- `uo_out[0]` still shows the value written to pin 0.
+| Pin | Pad |
+|-----|-----|
+| 0 | `uio[7]` |
+| 1 | `uio[6]` |
+| 2 | `uio[5]` |
+| 3 | `uio[4]` |
+
+The host sets each pad's mode with PINCFG (`0x80`, then one byte: 2 bits per pin, pin 0 in bits 1:0). The
+program controls each pad through its PINDIRS bit (`SET PINDIRS` or `OUT PINDIRS`) and its pin value:
+
+| Mode | Value | Pad | Pin reads |
+|------|-------|-----|-----------|
+| Off | 0 | Not used by the pin. `uio[6:4]` show `RUNNING`, `RX_NOT_EMPTY`, `TX_FULL` | `ui_in` |
+| Push-pull | 1 | Drives the pin's value while its PINDIRS bit is set; released (high impedance) otherwise | The pad, always |
+| Open drain | 2 | Pulls low while the PINDIRS bit is set and the pin is 0; released otherwise. Never drives high | The pad while PINDIRS is set, `ui_in` otherwise |
+| Input | 3 | Never driven | The pad, always |
+
+After reset, PINCFG is `0x02`: pin 0 is open drain on `uio[7]` and pins 1-3 are off, so the status outputs work
+as before. Only `rst_n` resets PINCFG.
+
+- Open drain suits I2C SDA: a released line is pulled high by an external resistor, and the program reads the
+  bus as it really is, including another device pulling it low.
+- Push-pull suits half-duplex lines that are driven both ways and then handed over, such as USB D+/D-,
+  1-Wire with a strong pull-up, or SWDIO.
+- `uo_out[0-3]` still show the values written to pins 0-3, whatever the pad mode.
+- PINDIRS bits 7:4 have no effect.
 
 All output pins reset high (`0xFF`), on `rst_n` and on a CTRL state machine reset. High is the idle level of UART
 TX, SPI `CS_N`, I2C SCL and a released SDA, so nothing looks active before a program runs. Because pin 0 is
-already high, setting `PINDIRS[0]` leaves the open-drain line released. If a program clears pin 0 first, set it
+already high, setting a PINDIRS bit leaves an open-drain line released. If a program clears pin 0 first, set it
 high again before setting `PINDIRS[0]`, or the line is pulled low for a cycle.
 
-`ui_in` and `uio[7]` pass through 2-flop synchronizers, so inputs from another clock domain are safe to sample.
+`ui_in` and the pads `uio[7:4]` pass through 2-flop synchronizers, so inputs from another clock domain are safe to sample.
 The state machine sees every input 2 cycles after it changes: a `WAIT` completes 3 cycles after its pin changes,
-and a pin 0 read sees the state machine's own open-drain drive 2 cycles late. The protocol programs' timing
+and a pad read sees the state machine's own drive 2 cycles late. The protocol programs' timing
 allows for this, including two chips talking to each other, where the delay applies at both ends.
 
 The `uio` pins are an SPI host interface, laid out as a standard SPI Pmod. The host uses it to load the program,
@@ -84,9 +284,9 @@ write the TX FIFO, read the RX FIFO, and start or stop the state machine.
 | `uio[1]` | in  | `MOSI` |
 | `uio[2]` | out | `MISO` |
 | `uio[3]` | in  | `SCK` |
-| `uio[4]` | out | `TX_FULL` |
-| `uio[5]` | out | `RX_NOT_EMPTY` |
-| `uio[6]` | out | `RUNNING` |
+| `uio[4]` | out | `TX_FULL`, or pin 3's pad (USB device pull-up) |
+| `uio[5]` | out | `RX_NOT_EMPTY`, or pin 2's pad (USB D-) |
+| `uio[6]` | out | `RUNNING`, or pin 1's pad (USB D+) |
 | `uio[7]` | in/out | State machine pin 0, open drain (only while `PINDIRS[0]` is set) |
 
 SPI mode 0 (CPOL=0, CPHA=0), MSB first, single device. SCK is sampled on the system clock, so it must be at most
@@ -98,16 +298,32 @@ shifts in, `MISO` returns the status byte.
 | Command | Name | Following bytes | Effect |
 |---------|------|-----------------|--------|
 | `0x00` | STATUS | none | Clears the sticky `TX_OVF` and `RX_UDF` flags after reporting them |
-| `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32). Allowed while running |
+| `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32) in the bank of each selected state machine. Allowed while running |
 | `0x5a` | WRITE_IMEM | `{hi, lo}` per word | The same, starting at address `16 + a` |
+| `0x60` | CLKDIV | `{hi, lo}` | The state machine executes one instruction every `{hi, lo} + 1` clocks (default 0: every clock). Takes effect at once, even while running. Only `rst_n` resets it |
 | `0x20` | WRITE_TX | data bytes | Pushes each byte into the TX FIFO. A byte sent while the FIFO is full is dropped and sets `TX_OVF` |
 | `0x30` | READ_RX | one dummy byte per byte read | Pops one byte from the RX FIFO per byte clocked out. Reads while empty return `0x00` and set `RX_UDF` |
-| `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins; not the program). `c[3]`: flush both FIFOs |
+| `0xAs` | CRC | 4 bytes, MSB first | CRC setup, MSB-aligned to bit 31: `s = 0` polynomial, `1` start value, `2` check value. `s = 4`-`6`: the same for setup B (its top 16 bits). Default 0 |
+| `0x9p` | BITCLK | none, or `{hi, lo}` | `p = {resync, pin[2:0]}`: re-align the bit clock on transitions of state machine pin `pin` while `resync` is set. `{hi, lo}`: bit clock period in quarter state machine cycles (default 40: 10 cycles per bit) |
+| `0xB0` | LINECFG | 2 bytes, `[7:0]` then `[11:8]` | Line coder setup (see [Line coder](#line-coder)). Default 0 |
+| `0x80` | PINCFG | 1 byte | Pad modes of pins 0-3, 2 bits each (see [Pins](#pins)). Default `0x02` |
+| `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins, all four IRQ flags; not the program). `c[3]`: flush both FIFOs |
+| `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `[4:3]` home IMEM bank, `[5]` FIFO transactions (see [Two state machines](#two-state-machines)). Default: base 0, SM0 bank 0, SM1 bank 1, no transactions |
+| `0xD0` | OWNER | 1 byte | Bit `k` set: SM1 drives physical pin `k`. Default `0x00` (SM0 drives every pin) |
+| `0xEm` | SELECT | none, or 1 to read | `m[0]` SM0, `m[1]` SM1: the state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the four IRQ flags |
+| `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps) |
 
-Unknown commands are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
+SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG and EXEC; each state machine
+has its own copy of everything these set. With both selected, writes go to both, which starts them on the same
+clock (`0xE3`, then `0x41`). STATUS and READ_RX read SM1 only when SM1 alone is selected, and SM0 otherwise.
+PINCFG and OWNER are shared. After reset SM0 is selected, so a host that never sends SELECT
+drives SM0 alone.
+
+Unknown commands (`0x7?`) are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
 also halts. Common CTRL bytes: `0x41` run, `0x40` halt, `0x42` single-step, `0x4C` halt + reset + flush.
 
-Status byte, MSB first: `{RUNNING, TX_FULL, TX_EMPTY, RX_FULL, RX_EMPTY, TX_OVF, RX_UDF, 1}`. Bit 0 is always 1,
+Status byte, MSB first: `{RUNNING, TX_FULL, TX_EMPTY, RX_FULL, RX_EMPTY, TX_OVF, RX_UDF, 1}`, for the state
+machine STATUS reads (`TX_OVF` and `RX_UDF` are shared). Bit 0 is always 1,
 so reading `0x00` or `0xFF` means no device is responding. After reset the status is `0x29`.
 
 If `CS_N` rises in the middle of a byte, that partial byte is discarded. In a READ_RX, a byte is popped from the
@@ -115,14 +331,16 @@ FIFO as soon as its first bit is clocked out, so aborting partway through a byte
 
 ### Protocol programs
 
-[`host/pioemu.py`](../host/pioemu.py) contains six programs, an assembler, and the helpers that frame each
-program's FIFO data. It runs unchanged on CPython and MicroPython. Every program runs at one bit per 10 clock
-cycles, which is 5 MHz at a 50 MHz clock, and fits in the 32-word instruction memory.
+[`host/pioemu.py`](../host/pioemu.py) contains seven programs, an assembler, and the helpers that frame each
+program's FIFO data. It runs unchanged on CPython and MicroPython. Every program fits in the 32-word instruction
+memory. All but `UART_RX_BITCLK` run at one bit per 10 clock cycles, which is 5 MHz at a 50 MHz clock;
+`UART_RX_BITCLK` runs at whatever rate the bit clock is set to.
 
 | Program | Words | Outputs | Inputs | Host writes (TX FIFO) | Host reads (RX FIFO) |
 |---------|-------|---------|--------|------------------------|----------------------|
 | `UART_TX` | 8 | `uo[0]` TX | | Data bytes | |
 | `UART_RX` | 9 | | `ui[0]` RX | | Received bytes |
+| `UART_RX_BITCLK` | 11 | | `ui[0]` RX | | Received bytes. Set up with `cmd_bitclk(cycles_per_bit, resync_pin=0)` |
 | `SPI_CONTROLLER` | 14 | `uo[0]` MOSI, `uo[1]` SCK, `uo[2]` CS_N | `ui[0]` MISO | `spi_frame(data)`: count − 1, then data | One byte read on MISO per byte sent |
 | `SPI_TARGET` | 13 | `uo[0]` MISO | `ui[0]` MOSI, `ui[1]` SCK, `ui[2]` CS_N | Reply bytes (0x00 when empty) | Bytes received on MOSI |
 | `I2C_CONTROLLER` | 15 | `uio[7]` SDA (open drain), `uo[1]` SCL | | `i2c_frame(writes, reads)`: bit count − 1, then the packed bitstream | Every bit sampled on SDA; `i2c_decode()` gives the ACKs and read data |
@@ -156,6 +374,47 @@ is a repeated START, which starts a new address byte. Two limits come from the t
   on its 8th bit confuses the target until the next START.
 - SDA must change at least one clock cycle after SCL falls. `I2C_CONTROLLER` waits 2.
 
+### Low-speed USB
+
+Low-speed USB (1.5 Mbit/s) runs as a state machine program, as a host or as a device:
+[`host/usbpio.py`](../host/usbpio.py) holds both programs and a driver for them, and
+[`host/usbls.py`](../host/usbls.py) builds the packets. USB needs replies within about 5 µs of a packet, much
+faster than an SPI host can manage, so the programs handle everything time-critical on the chip:
+
+- SYNC, NRZI coding, bit stuffing and EOP, through the line coder, with D- as D+'s complement;
+- clock recovery from the bit clock, which re-aligns on every transition, so a peer 1.5% off is fine;
+- CRC5 and CRC16 checks, with the CRC unit's two setups;
+- the handshake after each packet, and the device's reply to IN.
+
+Both roles use pins 1-3 on push-pull pads (state machine pin base 1):
+
+| Pin | USB |
+|-----|-----|
+| `uio[6]` | D+ |
+| `uio[5]` | D- |
+| `uio[4]` | Device: drives high to connect. A 1.5 kΩ resistor from here to D- tells the host a low-speed device is there |
+
+A host also needs 15 kΩ pull-downs on D+ and D-. The state machine clock must be 12.5 MHz or more.
+
+**Host** (SM0, 112 words). `Host.transaction(token, data)` writes the packets to the TX FIFO (a token and up to
+8 data bytes fit in its 16 entries; the program adds SYNC), then sets IRQ flag 2 to start, so a slow host never
+leaves a packet half written. The program sends them and waits up to 18 bit times for the reply. A DATA reply with a good CRC is ACKed by the program. The result is the reply (or a timeout,
+or a bad packet). `keepalive(True)` sends an EOP every 1 ms while idle, and `bus_reset(True)` holds SE0.
+
+**Device** (SM0, 120 words; SM1, 7 words). The program answers tokens sent to its address on its own:
+
+- **IN:** if a reply is armed for that endpoint (`arm(packet, ep)`), it sends it, otherwise NAK. The host's ACK
+  frees the reply (`in_done()`); without one, the reply is resent on the next IN (a FIFO rewind). Arming a STALL
+  handshake stalls that endpoint.
+- **SETUP / OUT:** it receives the DATA packet that follows, checks its CRC, and ACKs it, storing the token and
+  packet for the firmware (`received()`). After that it NAKs further OUTs until the firmware calls `accept()`.
+- Tokens for other addresses, and packets with bad CRCs, get no reply.
+- SM1 watches the bus for a reset (SE0 for 8 bit times); `bus_reset()` reports it and resets the address to 0.
+
+Replies start about 2.7 bit times after the end of a packet; USB allows 2 to 7.5. The firmware manages data
+toggles (DATA0/DATA1), retries and the control-transfer stages, and applies a new address with
+`set_address()` after the status stage of SET_ADDRESS.
+
 ## How to test
 
 The design is checked in simulation with cocotb and with formal proofs:
@@ -163,7 +422,7 @@ The design is checked in simulation with cocotb and with formal proofs:
 ```sh
 cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
-make protocols   # the six protocol programs: against software peers, and chip to chip
+make protocols   # the six protocol programs and low-speed USB: against software peers, and chip to chip
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
 ../formal/run_formal.sh
 ```
@@ -172,6 +431,10 @@ make rig         # the DE1-SoC test rig top level, with the testbench playing th
   cycle with random programs.
 - `test/test_protocols.py` loads each program over SPI. It runs the program against software models of the far
   end, which check the bit timing, and against a second copy of the chip.
+- `test/test_usb.py` tests the USB programs against line-level software models of a host and a device. It
+  checks turnaround times and clock tolerance (±1.5%). It also enumerates one chip from the other.
+- `test/test_features.py` and `test/test_two_sm.py` test EXEC, far jumps, status bits, FIFO transactions, CRC
+  setup B, the second state machine, pin bases and IRQ flags.
 - `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run
   against the gate-level netlist.
 
@@ -192,3 +455,5 @@ See the protocol programs table above for which pins each program uses.
 - An SPI host, such as the RP2040 on the Tiny Tapeout demo board or any microcontroller connected to the `uio`
   Pmod header. [`host/esp32/pio_host.py`](../host/esp32/pio_host.py) is a MicroPython driver for it.
 - For I2C, a pull-up (for example 4.7 kΩ) on `uio[7]` (SDA).
+- For low-speed USB, D+ on `uio[6]` and D- on `uio[5]` (3.3 V signalling). A host needs 15 kΩ pull-downs on
+  both lines and must supply 5 V VBUS to the device. A device needs 1.5 kΩ from `uio[4]` to D-.

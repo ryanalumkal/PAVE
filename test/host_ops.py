@@ -6,6 +6,7 @@ protocol tests (tb_pair) and the DE1-SoC rig tests (tb_de1soc)."""
 from cocotb.triggers import ClockCycles
 
 import pioemu as P
+from pioemu import FIFO_DEPTH
 from spi_host import (
     CTRL_RUN,
     CTRL_SM_RST,
@@ -64,12 +65,12 @@ async def preload(host, frame):
     (slower) SPI host mid-frame and the bit timing is exact. A fifth byte is
     sent straight after resuming: the first PULL has made room by then, and it
     lands long before the program needs it."""
-    assert len(frame) <= 5, "4 bytes fit the TX FIFO, plus one sent right after resuming"
+    assert len(frame) <= FIFO_DEPTH + 1, "the TX FIFO's worth, plus one sent right after resuming"
     await spi_ctrl(host, 0)  # halt (no reset)
-    await spi_write_tx(host, frame[:4])
+    await spi_write_tx(host, frame[:FIFO_DEPTH])
     await spi_ctrl(host, CTRL_RUN)
-    if frame[4:]:
-        st = await spi_write_tx(host, frame[4:])
+    if frame[FIFO_DEPTH:]:
+        st = await spi_write_tx(host, frame[FIFO_DEPTH:])
         assert not st & ST_TX_FULL
 
 

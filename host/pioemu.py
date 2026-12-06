@@ -41,6 +41,25 @@ CMD_WRITE_TX = 0x20
 CMD_READ_RX = 0x30
 CMD_CTRL = 0x40
 CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
+CMD_CLKDIV = 0x60  # then {hi, lo}: one instruction every {hi, lo} + 1 clocks
+CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
+CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
+CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
+CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
+CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [3] IMEM bank
+CMD_OWNER = 0xD0   # then 1 byte: bit k set = SM1 drives physical pin k
+CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit 0 SM0, bit 1 SM1);
+                   #   a following byte returns the four IRQ flags
+CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
+
+# Two state machines. SELECT picks which ones the per-state-machine commands
+# (WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG)
+# go to; STATUS and READ_RX read SM1 only when SM1 alone is selected.
+SM0, SM1, SM_BOTH = 1, 2, 3
+
+# Pad modes (PINCFG): state machine pin k (0-3) can use pad uio[7-k]
+PAD_OFF, PAD_PP, PAD_OD, PAD_IN = range(4)  # status output / push-pull / open drain / input
+PINCFG_RESET = PAD_OD  # pin 0 open drain (I2C SDA on uio[7]), pins 1-3 off
 
 CTRL_RUN = 1 << 0
 CTRL_STEP = 1 << 1
@@ -58,7 +77,7 @@ ST_RX_UDF = 1 << 1
 ST_MARKER = 1 << 0
 STATUS_AFTER_RESET = ST_TX_EMPTY | ST_RX_EMPTY | ST_MARKER  # 0x29
 
-FIFO_DEPTH = 4
+FIFO_DEPTH = 16
 
 
 def cmd_status():
@@ -69,13 +88,111 @@ def cmd_ctrl(bits):
     return [CMD_CTRL | (bits & 0xF)]
 
 
+def cmd_select(mask):
+    """Send later per-state-machine commands to SM0, SM1 or SM_BOTH (sticky; SM0 after reset)."""
+    return [CMD_SELECT | (mask & 3)]
+
+
+def cmd_smcfg(base=0, bank=None, txn=False):
+    """Pin base (state machine pin i is physical pin (i + base) mod 8), home
+    IMEM bank (0-3; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
+    writes it and a CTRL reset starts there) and FIFO transactions (SET FIFO)
+    of the selected state machine(s)."""
+    assert bank in (0, 1, 2, 3), "give the bank: SMCFG sets every field"
+    return [CMD_SMCFG, (base & 7) | (bank << 3) | (int(bool(txn)) << 5)]
+
+
+def cmd_irq_flags(mask=1):
+    """SELECT mask (send the one in use to keep it) plus one byte: reply[1] is
+    the four IRQ flags."""
+    return [CMD_SELECT | (mask & 3), 0x00]
+
+
+def cmd_exec(instr):
+    """The selected state machines run instr once, next, even while halted; the
+    PC doesn't advance (a jump still jumps)."""
+    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF]
+
+
+def cmd_owner(sm1_pins):
+    """Physical pins driven by SM1 (bit k = pin k); the rest stay with SM0."""
+    return [CMD_OWNER, sm1_pins & 0xFF]
+
+
 def cmd_write_imem(addr, words):
-    """WRITE_IMEM from addr (0-31); the address wraps at 32."""
+    """WRITE_IMEM from addr (0-31) in the bank of each selected state machine;
+    the address wraps at 32."""
     addr &= IMEM_DEPTH - 1
     payload = [(CMD_WRITE_IMEM_HI if addr >= 16 else CMD_WRITE_IMEM) | (addr & 0xF)]
     for word in words:
         payload += [(word >> 8) & 0xFF, word & 0xFF]
     return payload
+
+
+def cmd_clkdiv(divisor):
+    """Run the state machine at clk / divisor (1-65536); 1 is full speed."""
+    assert 1 <= divisor <= 0x10000
+    n = divisor - 1
+    return [CMD_CLKDIV, (n >> 8) & 0xFF, n & 0xFF]
+
+
+def divisor_for(clk_hz, tick_hz):
+    """Integer divisor that brings clk_hz closest to tick_hz, and the tick rate it gives."""
+    d = max(1, min(0x10000, round(clk_hz / tick_hz)))
+    return d, clk_hz / d
+
+
+def cmd_pincfg(pin0=PAD_OD, pin1=PAD_OFF, pin2=PAD_OFF, pin3=PAD_OFF):
+    return [CMD_PINCFG, pin0 | (pin1 << 2) | (pin2 << 4) | (pin3 << 6)]
+
+
+def bitdiv_for(cycles_per_bit):
+    """BITCLK period (quarter state machine cycles) for a bit length in cycles."""
+    q = round(4 * cycles_per_bit)
+    assert 4 <= q <= 0xFFFF, "bit clock period out of range"
+    return q
+
+
+def cmd_bitclk(cycles_per_bit, resync_pin=None):
+    """Bit clock for WAIT BIT: one strobe per bit, re-aligned on every transition
+    of resync_pin (a state machine pin 0-7) if given."""
+    q = bitdiv_for(cycles_per_bit)
+    arg = 0 if resync_pin is None else 0x8 | (resync_pin & 7)
+    return [CMD_BITCLK | arg, q >> 8, q & 0xFF]
+
+
+# CRC presets: (width, polynomial, start value, check value). The check value is
+# what the CRC register holds after a whole frame, CRC included, has gone through
+# in wire order; MOV ..., CRC_OK compares against it.
+CRC_USB5 = (5, 0x05, 0x1F, 0x0C)
+CRC_USB16 = (16, 0x8005, 0xFFFF, 0x800D)
+CRC_CAN15 = (15, 0x4599, 0x0000, 0x0000)
+CRC_ETH32 = (32, 0x04C11DB7, 0xFFFFFFFF, 0xC704DD7B)
+CRC_SMBUS8 = (8, 0x07, 0x00, 0x00)
+
+
+def cmd_crc(width, poly, init, check, setup_b=False):
+    """Host transactions that set up the CRC unit (send each one separately).
+    Values are shifted up so the CRC's top bit is bit 31. setup_b: the second
+    setup (at most 16 bits wide), which SET CRC with CRC_SETUP_B restarts into."""
+    assert not setup_b or width <= 16, "setup B is at most 16 bits wide"
+    shift = 32 - width
+    out = []
+    for arg, value in enumerate((poly, init, check)):
+        arg |= 4 if setup_b else 0
+        v = (value << shift) & 0xFFFFFFFF
+        out.append([CMD_CRC | arg, v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF])
+    return out
+
+
+def cmd_linecfg(pin=0, diff=False, nrzi=False, idle=0, stuff=0, stuff_ones=True):
+    """Line coder setup: coded pin (and its complement on pin + 1 if diff), NRZI
+    (a 0 is a transition), the idle line level, and bit stuffing after `stuff`
+    bits (0 = off): runs of 1s (USB, HDLC) or, with stuff_ones=False, runs of
+    either value (CAN)."""
+    lo = (pin & 7) | (diff << 3) | (nrzi << 4) | ((idle & 1) << 5) | ((stuff > 0) << 6)
+    hi = (stuff & 7) | (stuff_ones << 3)
+    return [CMD_LINECFG, lo, hi]
 
 
 def cmd_write_tx(data):
@@ -116,6 +233,15 @@ PINS, X, Y, NULL, PINDIRS, PC, ISR, OSR = 0, 1, 2, 3, 4, 5, 6, 7  # SET/OUT/IN/M
 ALWAYS, NOT_X, X_DEC, NOT_Y, Y_DEC, X_NE_Y, PIN0, PIN1 = range(8)  # JMP conditions
 # PIN0 / PIN1: jump if state machine pin 0 / pin 1 is high
 MOV_NONE, MOV_INVERT, MOV_BITREV = 0, 1, 2
+SET_CRC = 3              # SET destination 3: CRC control (CRC_* bits below)
+SET_LINE = 5             # SET destination 5: line coder control (LINE_* bits below)
+LINE_RX, LINE_TX, LINE_RESTART = 1, 2, 4
+CRC_RESTART, CRC_OUT, CRC_IN, CRC_NEXT_BYTE, CRC_SETUP_B = 1, 2, 4, 8, 16
+SET_FIFO = 6             # SET destination 6: FIFO transactions (FIFO_* bits below)
+FIFO_RX_COMMIT, FIFO_RX_DISCARD, FIFO_TX_COMMIT, FIFO_TX_REWIND, FIFO_TX_FLUSH = 1, 2, 4, 8, 16
+MOV_STATUS = 3           # MOV op 3: a status bit (STATUS_* sources below)
+STATUS_IRQ0, STATUS_TX_EMPTY, STATUS_RX_FULL, STATUS_OSR_EMPTY, STATUS_ISR_EQ_OSR = 0, 4, 5, 6, 7
+MOV_CRC_OK, MOV_CRC = 4, 5  # MOV sources: 1 if the CRC matches the check value; its top byte
 
 
 # ---------------------------------------------------------------------------
@@ -125,6 +251,38 @@ MOV_NONE, MOV_INVERT, MOV_BITREV = 0, 1, 2
 
 def jmp(addr, cond=ALWAYS, delay=0, side=None):
     return encode(OP_JMP, cond, addr, ds(delay, side))
+
+
+WAIT_GPIO, WAIT_BIT, WAIT_IRQ = 0, 1, 2  # WAIT sources
+IRQ_FLAGS = 4  # shared by both state machines
+
+
+def irq(flag, clear=False, delay=0, side=None):
+    """IRQ SET / IRQ CLEAR flag (0-3)."""
+    return encode(OP_IRQ, (1 << 1) if clear else 0, flag & 3, ds(delay, side))
+
+
+def call(addr, delay=0, side=None):
+    """CALL addr (in this bank): one-level subroutine call; RET returns."""
+    return encode(OP_IRQ, 0b100, addr, ds(delay, side))
+
+
+def ret(delay=0, side=None):
+    """RET: jump back to the instruction after the last CALL (bank included)."""
+    return encode(OP_IRQ, 0b110, 0, ds(delay, side))
+
+
+def wait_irq(pol, flag, delay=0, side=None):
+    """WAIT 1 IRQ flag: stall until the flag is set, then clear it.
+    WAIT 0 IRQ flag: stall until it is clear."""
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, flag & 3, ds(delay, side))
+
+
+def wait_bit(realign=False, delay=0, side=None):
+    """WAIT 1 BIT: stall until the next bit clock strobe (the middle of a bit).
+    realign (WAIT 0 BIT): restart the bit clock so it strobes half a bit from
+    now, dropping any held strobe; never stalls."""
+    return encode(OP_WAIT, ((0 if realign else 1) << 2) | WAIT_BIT, 0, ds(delay, side))
 
 
 def wait(pol, pin, delay=0, side=None):
@@ -157,10 +315,96 @@ def set_(dest, value, delay=0, side=None):
     return encode(OP_SET, dest, value, ds(delay, side))
 
 
+def set_osr(value, side=None):
+    """SET OSR, imm8 (OSR full): the delay field carries the top 3 bits, so no delay."""
+    field = (value >> 5) & 7
+    if side is not None:
+        field |= 0x10 | ((side & 1) << 3)
+    return encode(OP_SET, 7, value & 0x1F, field)
+
+
+def status(dest, src, delay=0, side=None):
+    """MOV dest, STATUS src: 1 if the condition holds, else 0 (IRQ flag src for 0-3)."""
+    return encode(OP_MOV, dest, (MOV_STATUS << 3) | (src & 7), ds(delay, side))
+
+
 def padded(program):
     """Fill the rest of IMEM with JMP-to-self so stale words can never run."""
     assert len(program) <= IMEM_DEPTH, f"program is {len(program)} words, IMEM holds {IMEM_DEPTH}"
     return program + [jmp(i) for i in range(len(program), IMEM_DEPTH)]
+
+
+IMEM_BANKS = 4  # 128 words: four banks of 32
+
+
+def far_code(bank, pc):
+    """SET X value for a far jump with MOV PC, ::X to word pc (0, 8, 16 or 24) of bank."""
+    assert pc % 8 == 0, "MOV PC, ::X reaches words 0, 8, 16 and 24 of a bank"
+    addr = (bank << 5) | pc  # bits 6:3 come from X bits 1:4
+    return sum(((addr >> (6 - i)) & 1) << (i + 1) for i in range(4))
+
+
+class Asm:
+    """A program that spans banks. Words are placed with org(bank, pc); labels
+    are names; JMP / CALL targets must be in the same bank (the hardware's
+    5-bit address), and far(label) jumps anywhere (word 0, 8, 16 or 24)."""
+
+    def __init__(self):
+        self.items = {}   # address (bank * 32 + pc) -> int or callable(asm) -> int
+        self.labels = {}
+        self.here = 0
+        self.bank = 0
+
+    def org(self, bank, pc=0):
+        self.bank, self.here = bank, bank * IMEM_DEPTH + pc
+
+    def label(self, name):
+        assert name not in self.labels, name
+        self.labels[name] = self.here
+
+    def put(self, item):
+        assert self.here // IMEM_DEPTH == self.bank, "code runs off the end of bank %d" % self.bank
+        assert self.here not in self.items, "word %d used twice" % self.here
+        self.items[self.here] = item
+        self.here += 1
+
+    def local(self, name, at):
+        if isinstance(name, int):  # a word number in this bank
+            return name
+        addr = self.labels[name]
+        assert addr // IMEM_DEPTH == at // IMEM_DEPTH, \
+            "%s is in bank %d, not %d: use far()" % (name, addr // IMEM_DEPTH, at // IMEM_DEPTH)
+        return addr % IMEM_DEPTH
+
+    # instructions with label targets
+    def jmp(self, target, cond=ALWAYS, **kw):
+        here = self.here
+        self.put(lambda a: jmp(a.local(target, here), cond, **kw))
+
+    def call(self, target, **kw):
+        here = self.here
+        self.put(lambda a: call(a.local(target, here), **kw))
+
+    def far(self, target):
+        """SET X, ...; MOV PC, ::X: a jump to any bank (X is overwritten)."""
+        self.put(lambda a: set_(X, far_code(a.labels[target] // IMEM_DEPTH, a.labels[target] % IMEM_DEPTH)))
+        self.put(mov(PC, X, MOV_BITREV))
+
+    def __call__(self, *words):
+        for w in words:
+            self.put(w)
+
+    def assemble(self):
+        """{bank: [32 words]} for the banks used; unused words are JMP-to-self."""
+        out = {}
+        for addr, item in self.items.items():
+            bank = addr // IMEM_DEPTH
+            words = out.setdefault(bank, [jmp(i) for i in range(IMEM_DEPTH)])
+            words[addr % IMEM_DEPTH] = item(self) if callable(item) else item
+        return out
+
+    def used(self):
+        return {b: sum(1 for a in self.items if a // IMEM_DEPTH == b) for b in range(IMEM_BANKS)}
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +621,28 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
     return acks, reads
 
 
+# ---------------------------------------------------------------------------
+# Bit clock programs: the bit rate is set by BITCLK, not by instruction timing,
+# so any rate (fractions of a cycle included) runs with the same program
+# ---------------------------------------------------------------------------
+
+# 8N1 receiver on ui[0]. Configure with cmd_bitclk(cycles_per_bit, resync_pin=0):
+# the bit clock re-aligns on every edge, so the sender's clock may be several
+# percent off.
+UART_RX_BITCLK = [
+    wait(0, 0),                 # 0: start bit edge
+    wait_bit(realign=True),     # 1: next strobe: the middle of the start bit
+    wait_bit(),                 # 2
+    set_(X, 7),                 # 3
+    wait_bit(),                 # 4: middle of a data bit
+    in_(PINS, 1),               # 5: (IN shifts left, so the byte arrives reversed)
+    jmp(4, X_DEC),              # 6
+    mov(ISR, ISR, MOV_BITREV),  # 7: LSB first -> normal bit order
+    push(blk=0),                # 8
+    wait_bit(),                 # 9: middle of the stop bit
+    jmp(0),                     # 10
+]
+
 PROGRAMS = {
     "uart_tx": UART_TX,
     "uart_rx": UART_RX,
@@ -384,6 +650,7 @@ PROGRAMS = {
     "spi_target": SPI_TARGET,
     "i2c_controller": I2C_CONTROLLER,
     "i2c_target": I2C_TARGET,
+    "uart_rx_bitclk": UART_RX_BITCLK,
 }
 
 for _name, _program in PROGRAMS.items():

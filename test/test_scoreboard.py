@@ -22,6 +22,7 @@ from pio_model import (
     MOV_OPS,
     MOV_SRCS,
     OP_IN,
+    OP_IRQ,
     OP_JMP,
     OP_MOV,
     OP_OUT,
@@ -44,11 +45,15 @@ STATE_REGS = ("x", "y", "isr", "osr")
 
 
 def sm(dut):
-    return dut.user_project
+    return dut.user_project.sm0
 
 
 def imem_depth(dut):
-    return len(sm(dut).instruction_memory)
+    return 32  # SM0 runs bank 0: words 0-31
+
+
+def imem(dut):
+    return dut.user_project.instruction_memory
 
 
 def _int(handle):
@@ -71,6 +76,18 @@ def dut_state(dut):
         isr_count=_int(s.isr_count),
         osr_count=_int(s.osr_count),
         delay_cnt=_int(s.delay_cnt),
+        bc_phase=_int(s.bc_phase),
+        bc_pending=_int(s.bc_pending),
+        bc_last=_int(s.bc_last),
+        crc=_int(s.crc),
+        crc_feed=_int(s.crc_feed),
+        irq=_int(dut.user_project.irq),
+        bank=_int(s.bank),
+        crc_sel=_int(s.crc_sel),
+        link=_int(s.link),
+        **{f: _int(getattr(s, f)) for f in (
+            "lc_rx", "lc_tx", "lc_tx_lvl", "lc_tx_last", "lc_rx_prev", "lc_rx_last",
+            "lc_rx_bit", "lc_err", "lc_tx_run", "lc_rx_run")},
     )
 
 
@@ -102,6 +119,11 @@ class Scoreboard:
         if int(self.dut.uio_out.value) & ~UIO_OE_HOST & 0xFF:
             problems.append(f"uio_out drives input pins: {int(self.dut.uio_out.value):#04x}")
         if problems:
+            if os.environ.get("PIO_DEBUG_FIFO"):
+                f = self.dut.user_project.sm0.rx_fifo
+                problems.append("rtl rx wr=%s rd=%s wr_mark=%s; model rx wr=%d rd=%d wr_mark=%d txn=%d" % (
+                    f.wr_ptr.value, f.rd_ptr.value, f.wr_mark.value, self.model.rx_fifo.wr,
+                    self.model.rx_fifo.rd, self.model.rx_fifo.wr_mark, self.model.txn))
             raise AssertionError(self.report(problems))
 
     def report(self, problems):
@@ -130,9 +152,9 @@ async def reset_and_load(dut, program, depth):
     """Hold reset, deposit IMEM directly (unwritten words are JMP-to-self)."""
     await FallingEdge(dut.clk)
     dut.rst_n.value = 0
-    for addr in range(depth):
+    for addr in range(4 * depth):  # every bank: far jumps can reach them all
         word = program[addr] if addr < len(program) else (addr & 0x1F)
-        sm(dut).instruction_memory[addr].value = word
+        imem(dut)[addr].value = word
     await ClockCycles(dut.clk, 2)
 
 
@@ -153,11 +175,40 @@ def deposit(dut, model, name, value):
 async def release_reset(dut, model, rng, randomize_state):
     await FallingEdge(dut.clk)
     dut.rst_n.value = 1
-    sm(dut).spi.running.value = 1
+    sm(dut).running.value = 1
     model.reset()
     if randomize_state:
         for name in STATE_REGS:
             deposit(dut, model, name, interesting_byte(rng))
+    randomize_host_regs(dut, model, rng)
+
+
+def randomize_host_regs(dut, model, rng):
+    """Random CRC, line coder and bit clock setup (host registers), in the DUT and
+    the model alike, so SET CRC / SET LINE / WAIT BIT and IN / OUT PINS exercise them."""
+    for name in ("crc_poly", "crc_init", "crc_check"):
+        value = rng.getrandbits(32)
+        getattr(sm(dut), name).value = value
+        setattr(model, name, value)
+    for name in ("crc_poly_b", "crc_init_b", "crc_check_b"):
+        value = rng.getrandbits(16)
+        getattr(sm(dut), name).value = value
+        setattr(model, name, value)
+    # Random line coder setup, with short bits and runs so stuffing happens often
+    linecfg = rng.getrandbits(12)
+    if rng.random() < 0.75:  # mostly stuffing on, with short runs
+        linecfg = (linecfg | 1 << 6) & ~0x700 | (rng.choice([0, 1, 2, 3, 6]) << 8)
+    sm(dut).linecfg.value = linecfg
+    model.linecfg = linecfg
+    bitdiv = rng.choice([6, 9, 12, 40, 40])
+    sm(dut).bitdiv.value = bitdiv
+    model.bitdiv = bitdiv
+    bitcfg = rng.getrandbits(4)
+    sm(dut).bitcfg.value = bitcfg
+    model.bitcfg = bitcfg
+    txn = rng.getrandbits(1)
+    sm(dut).txn.value = txn
+    model.txn = txn
 
 
 async def clock_and_check(dut, model, sb, ui_in, uio7=None):
@@ -183,8 +234,8 @@ async def clock_and_check(dut, model, sb, ui_in, uio7=None):
 
 def random_instr(rng, n):
     op = rng.choices(
-        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET],
-        weights=[3, 2, 3, 3, 3, 3],
+        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET, OP_IRQ],
+        weights=[3, 2, 3, 3, 3, 3, 2],
     )[0]
     # Mostly short or no delays so programs still make progress in 64 cycles
     delay = ds(rng.choice([0, 0, 0, 1, rng.randrange(8)]), rng.choice([None, None, 0, 1]))
@@ -192,6 +243,8 @@ def random_instr(rng, n):
     if op == OP_JMP:
         return encode(OP_JMP, rng.randrange(8), rng.randrange(n), delay)
     if op == OP_WAIT:
+        if rng.random() < 0.3:  # WAIT IRQ on flags 0-1, which the IRQs below set
+            return encode(OP_WAIT, (rng.getrandbits(1) << 2) | 2, rng.randrange(2), delay)
         return encode(OP_WAIT, rng.getrandbits(3), rng.getrandbits(5), delay)
     if op == OP_IN:
         return encode(OP_IN, rng.randrange(8), count, delay)
@@ -199,8 +252,18 @@ def random_instr(rng, n):
         dest = rng.choice([d for d in range(8) if OUT_DESTS[d] != "PC"])
         return encode(OP_OUT, dest, count, delay)
     if op == OP_MOV:
+        if rng.random() < 0.15:  # MOV Y, X, so JMP X!=Y sometimes falls through
+            return encode_mov(2, 1, 0, delay)
         dest = rng.choice([d for d in range(8) if MOV_DESTS[d] != "PC"])
         return encode_mov(dest, rng.randrange(8), rng.randrange(4), delay)
+    if op == OP_IRQ:
+        if rng.random() < 0.3:  # CALL / RET (bit 7 set)
+            return encode(OP_IRQ, 0b100 | (rng.getrandbits(1) << 1), rng.randrange(n), delay)
+        # IRQ SET / CLEAR, mostly on flags 0-1, which the WAIT IRQs above use
+        clear = rng.random() < 0.25  # mostly SET, so WAIT 1 IRQ finds flags to take
+        return encode(OP_IRQ, (clear << 1) | rng.getrandbits(1), rng.choice([0, 1, 0, 1, 2, 3]), delay)
+    if rng.random() < 0.3:  # SET LINE, often transmitting, so the line coder gets exercised
+        return encode(OP_SET, 5, rng.getrandbits(5) | (rng.getrandbits(1) << 1), delay)
     return encode(OP_SET, rng.randrange(8), rng.getrandbits(5), delay)
 
 
@@ -250,7 +313,7 @@ def keeps_pc_in_imem(model, word):
     for ui_in in (0x00, 0xFF):
         trial = PioModel(imem_depth=model.imem_depth, state=replace(model.state), imem=list(model.imem),
                          sync=list(model.sync))
-        trial.imem[model.state.pc] = word
+        trial.imem[model.pc_addr] = word
         trial.step(ui_in, ~ui_in & 1)
         if trial.state.pc >= model.imem_depth:
             return False
@@ -275,6 +338,8 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
             for name in STATE_REGS:
                 if rng.random() < refill_p:
                     deposit(dut, model, name, interesting_byte(rng))
+            if rng.random() < 1 / 300:
+                randomize_host_regs(dut, model, rng)
         if model.state.delay_cnt:
             # Nothing issues this cycle, so don't spend a word on it
             await clock_and_check(dut, model, sb, interesting_byte(rng))
@@ -291,15 +356,25 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
             retries += 1
             if retries > 4:
                 pending = None
-        sm(dut).instruction_memory[model.state.pc].value = word
-        model.imem[model.state.pc] = word
+        imem(dut)[model.pc_addr].value = word
+        model.imem[model.pc_addr] = word
         await clock_and_check(dut, model, sb, interesting_byte(rng))
     return model
 
 
 def random_words(rng):
+    """Uniform 16-bit words, plus extra bit clock WAITs: a WAIT 1 BIT only stalls
+    shortly after a WAIT 0 BIT (or another WAIT 1 BIT) drops the held strobe."""
     while True:
-        yield rng.getrandbits(16)
+        r = rng.random()
+        if r < 1 / 16:
+            yield encode(OP_WAIT, (rng.getrandbits(1) << 2) | 1, rng.getrandbits(5), rng.getrandbits(5))
+        elif r < 2 / 16:  # SET LINE (line coder on/off) and 1-bit IN/OUT PINS through it
+            yield encode(OP_SET, 5, rng.getrandbits(5), rng.getrandbits(5))
+        elif r < 4 / 16:
+            yield encode(rng.choice([OP_IN, OP_OUT]), 0, 1, rng.getrandbits(5))
+        else:
+            yield rng.getrandbits(16)
 
 
 @cocotb.test()

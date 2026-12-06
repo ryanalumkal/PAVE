@@ -62,6 +62,11 @@ async def setup(tb, link=LINK_NONE):
     tb.a_ui_ext.value = 0
     tb.b_ui_ext.value = 0
     tb.sda_pull.value = 0
+    tb.usb_on.value = 0
+    tb.usb_ext_oe.value = 0
+    tb.usb_ext_dp.value = 0
+    tb.usb_ext_dm.value = 0
+    tb.usb_ext_pu.value = 0
     a = Host(tb.clk, tb.a_spi, tb.a_uio_out)
     b = Host(tb.clk, tb.b_spi, tb.b_uio_out)
     spi_idle(a)
@@ -111,7 +116,7 @@ async def test_uart_rx(dut):
 
     line = lambda v: set_bit(tb.a_ui_ext, 0, v)  # noqa: E731
     data = [0x55, 0x00, 0xFF, 0xA5]
-    await uart_send(tb.clk, line, data)  # back to back; fills the 4-deep RX FIFO
+    await uart_send(tb.clk, line, data)  # back to back; 4 bytes into the RX FIFO
     assert await stream(a, n_rx=4) == data
     data2 = [0x12, 0xC3, 0x01]
     await uart_send(tb.clk, line, data2, gap=3)
@@ -380,3 +385,33 @@ async def test_i2c_loopback(dut):
     assert [[b for b, _ in t] for t in mon.transactions] == [[ADDR << 1, 0x10, 0x9C], [ADDR << 1, 0x11]]
     check_scl(mon)
     no_errors(mon)
+
+
+# ---------------------------------------------------------------------------
+# Bit clock (WAIT BIT)
+# ---------------------------------------------------------------------------
+
+
+@cocotb.test()
+async def test_uart_rx_bitclk(dut):
+    """UART_RX_BITCLK at 37.5 cycles per bit (a fraction the fixed-timing
+    programs can't do), from senders 3% fast and 3% slow, re-aligned on edges."""
+    from cocotb.triggers import Timer
+
+    from spi_host import spi_transfer
+
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 0, 1)
+    cycles = 37.5
+    await spi_transfer(a, P.cmd_bitclk(cycles, resync_pin=0))
+    await start(a, P.UART_RX_BITCLK)
+    data = [0x55, 0x00, 0xFF, 0xA5]
+    for err in (+0.03, -0.03):
+        bit_ps = int(cycles * 10_000 / (1 + err))  # clk is 10 ns
+        for byte in data:  # back to back: one stop bit
+            for b in [0] + [(byte >> i) & 1 for i in range(8)] + [1]:
+                set_bit(tb.a_ui_ext, 0, b)
+                await Timer(bit_ps, unit="ps")
+        got = await stream(a, n_rx=len(data))
+        assert got == data, f"rate error {err:+.0%}: received {got}"

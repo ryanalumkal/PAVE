@@ -22,17 +22,21 @@ from machine import I2C, SPI, UART, Pin, SoftSPI
 import pioemu as P
 from pio_host import PioHost
 
-CLK_HZ = 1_000_000           # DE1-SoC SW[1:0] = 00
-BIT_HZ = CLK_HZ // P.BIT_CYCLES  # 100 kHz: UART baud, SPI SCK, I2C SCL of the programs
-HOST_SPI_HZ = CLK_HZ // 10   # host interface: at most clk/8
+# State machine clock set by the DE1-SoC switches:
+# SW[1:0] = 00 1 MHz, 01 5 MHz, 10 12.5 MHz, 11 25 MHz
+CLK_HZ = 1_000_000
+BIT_HZ = CLK_HZ // P.BIT_CYCLES  # UART baud, SPI SCK and I2C SCL of the chip's programs
+HOST_SPI_HZ = min(CLK_HZ // 10, 1_000_000)  # host interface: at most clk/8
+PEER_HZ = min(BIT_HZ // 2, 100_000)  # ESP32 SPI/I2C controllers: half the programs' rate or less
 
-# ESP32 GPIO numbers
-PIN_HOST_SCK, PIN_HOST_MOSI, PIN_HOST_MISO = 18, 23, 19
-PIN_CS_A, PIN_CS_B = 22, 4
-PIN_LINK0, PIN_LINK1 = 13, 14
-PIN_A_UI0, PIN_A_UI1, PIN_A_UI2 = 25, 26, 33   # -> chip A ui_in[2:0]
-PIN_A_UO0, PIN_A_UO1, PIN_A_UO2 = 32, 27, 34   # <- chip A uo_out[2:0]
-PIN_SDA = 21                                    # <-> shared open-drain SDA
+# ESP32-S3 GPIO numbers. They avoid the strapping pins (0, 3, 45, 46), flash and
+# octal PSRAM (26-37), native USB (19, 20) and the UART0 console (43, 44).
+PIN_HOST_SCK, PIN_HOST_MOSI, PIN_HOST_MISO = 12, 11, 13  # the S3's default SPI2 pins
+PIN_CS_A, PIN_CS_B = 10, 9
+PIN_LINK0, PIN_LINK1 = 4, 5
+PIN_A_UI0, PIN_A_UI1, PIN_A_UI2 = 6, 7, 15     # -> chip A ui_in[2:0]
+PIN_A_UO0, PIN_A_UO1, PIN_A_UO2 = 16, 17, 18   # <- chip A uo_out[2:0]
+PIN_SDA = 8                                     # <-> shared open-drain SDA
 
 LINK_NONE, LINK_I2C, LINK_UART, LINK_SPI = 0, 1, 2, 3
 ADDR = 0x52
@@ -145,7 +149,7 @@ def test_i2c_target_from_esp32():
     """ESP32 I2C controller -> I2C_TARGET (SCL on A_UI1, SDA on the shared pad)."""
     fresh(LINK_NONE)
     chip_a.load(P.I2C_TARGET)
-    i2c = I2C(0, scl=Pin(PIN_A_UI1), sda=Pin(PIN_SDA), freq=BIT_HZ // 2)
+    i2c = I2C(0, scl=Pin(PIN_A_UI1), sda=Pin(PIN_SDA), freq=PEER_HZ)
     # writeto() returns how many data bytes were ACKed (a NACKed address raises OSError).
     # Two transactions back to back: the target finds the STOP itself, no re-arming.
     for data in (bytes([0x10, 0x9C]), bytes([0x42])):
@@ -180,7 +184,7 @@ def test_spi_target_from_esp32():
     """ESP32 SoftSPI controller (MOSI A_UI0, SCK A_UI1, CS_N A_UI2, MISO A_UO0) -> SPI_TARGET."""
     fresh(LINK_NONE)
     cs = Pin(PIN_A_UI2, Pin.OUT, value=1)
-    spi = SoftSPI(baudrate=BIT_HZ // 2, polarity=0, phase=0,
+    spi = SoftSPI(baudrate=PEER_HZ, polarity=0, phase=0,
                   sck=Pin(PIN_A_UI1), mosi=Pin(PIN_A_UI0), miso=Pin(PIN_A_UO0))
     chip_a.load(P.SPI_TARGET)
     replies = [0x3C, 0xA5, 0x7E]
@@ -228,4 +232,5 @@ def main():
     print("%d passed, %d failed, %d skipped" % (passed, failed, len(TESTS) - passed - failed))
 
 
-main()
+if __name__ == "__main__":
+    main()

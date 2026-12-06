@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
+# SPDX-License-Identifier: Apache-2.0
+"""Hardware tests on the DE1-SoC rig over JTAG, with nothing on the GPIO header.
+
+The rig's In-System Sources and Probes block (HOST, in de1soc_top.v) lets the PC
+take the SPI host's place: this script bit-bangs SPI through the sources, picks
+the chip-to-chip link, and reads both chips' output pins through the probes. It
+runs Quartus's quartus_stp as a Tcl shell and talks to it over a pipe.
+
+    fpga/de1soc/build_wsl.sh && fpga/de1soc/build_wsl.sh program
+    fpga/de1soc/jtag_test.py
+
+Works from WSL (through /init + cmd.exe, like build_wsl.sh) or on a machine
+with quartus_stp on the PATH (set QUARTUS_STP to override). Any SW[1:0] clock
+setting works: the protocol timing is counted in state machine cycles.
+"""
+
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "host"))
+import pioemu as P  # noqa: E402
+import usbls as U  # noqa: E402
+import usbpio as UP  # noqa: E402
+
+LINK_NONE, LINK_I2C, LINK_UART, LINK_SPI = 0, 1, 2, 3
+CS_A, CS_B = 2, 3  # source bits
+JTAG_EN, RESET, USB_BUS = 1 << 6, 1 << 7, 1 << 8
+IDLE = JTAG_EN | (1 << CS_A) | (1 << CS_B)  # JTAG host on, both CS_N high, SCK low
+
+TCL = r"""
+set hw [lindex [get_hardware_names] 0]
+set dev ""
+foreach d [get_device_names -hardware_name $hw] { if {[string match "*5CSE*" $d]} { set dev $d } }
+start_insystem_source_probe -hardware_name $hw -device_name $dev
+set S 0x0C
+proc src {v} {
+    global S
+    set S $v
+    write_source_data -instance_index 0 -value_in_hex -value [format %03X $v]
+}
+proc probe {} { return [expr 0x[read_probe_data -instance_index 0 -value_in_hex]] }
+# One CS_N-low SPI mode 0 transaction on the chip whose CS_N is source bit cs.
+proc spi_xfer {cs bytes} {
+    global S
+    set base [expr {($S & ~0x0F) | 0x0C}]
+    set low  [expr {$base & ~(1 << $cs)}]
+    src $low
+    set rx {}
+    foreach byte $bytes {
+        set r 0
+        for {set i 7} {$i >= 0} {incr i -1} {
+            set v [expr {$low | ((($byte >> $i) & 1) << 1)}]
+            src $v
+            set r [expr {($r << 1) | (([probe] >> 16) & 1)}]
+            src [expr {$v | 1}]
+        }
+        lappend rx $r
+    }
+    src $low
+    src $base
+    return $rx
+}
+"""
+
+
+class Stp:
+    """quartus_stp -s as a Tcl shell over a pipe."""
+
+    def __init__(self):
+        stp = os.environ.get("QUARTUS_STP")
+        if stp:
+            cmd = [stp, "-s"]
+        elif os.path.exists("/init") and os.path.exists("/mnt/c/Windows/System32/cmd.exe"):
+            stp = stp or r"C:\intelFPGA_lite\20.1\quartus\bin64\quartus_stp.exe"
+            cmd = ["/init", "/mnt/c/Windows/System32/cmd.exe", "/c", stp + " -s"]
+        else:
+            cmd = ["quartus_stp", "-s"]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                  cwd="/mnt/c" if cmd[0] == "/init" else None)
+        self.n = 0
+        self.run(TCL)
+
+    def run(self, script):
+        """Evaluate Tcl (braces balanced) at global level; returns its result or
+        raises with the Tcl error."""
+        self.n += 1
+        tag = "@@%d@@" % self.n
+        self.p.stdin.write('if {[catch {%s} r]} {puts "%s ERR $r"} else {puts "%s OK $r"}\n'
+                           % (script, tag, tag))
+        self.p.stdin.flush()
+        log = []
+        while True:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError("quartus_stp exited:\n" + "".join(log[-20:]))
+            line = line.replace("\r", "")
+            i = line.find(tag)
+            if i < 0 or 'puts "' in line:  # not ours, or the shell echoing the command
+                log.append(line)
+                continue
+            status, _, result = line[i + len(tag) + 1:].rstrip("\n").partition(" ")
+            if status == "ERR":
+                raise RuntimeError("Tcl error: %s\n%s" % (result, "".join(log[-10:])))
+            return result
+
+    def close(self):
+        try:
+            self.run("end_insystem_source_probe")
+            self.p.stdin.write("exit\n")
+            self.p.stdin.flush()
+        except Exception:
+            pass
+        self.p.wait(timeout=30)
+
+
+class JtagHost:
+    """The PioHost interface (host/esp32/pio_host.py) over the JTAG sources."""
+
+    def __init__(self, stp, cs):
+        self.stp, self.cs = stp, cs
+
+    def xfer(self, data):
+        return [int(b) for b in self.stp.run("spi_xfer %d {%s}" % (self.cs, " ".join(str(d & 0xFF) for d in data))).split()]
+
+    def status(self):
+        return self.xfer(P.cmd_status())[0]
+
+    def ctrl(self, bits):
+        return self.xfer(P.cmd_ctrl(bits))[0]
+
+    def write_imem(self, addr, words):
+        return self.xfer(P.cmd_write_imem(addr, words))[0]
+
+    def clkdiv(self, divisor):
+        return self.xfer(P.cmd_clkdiv(divisor))[0]
+
+    def write_tx(self, data):
+        return self.xfer(P.cmd_write_tx(data))[0]
+
+    def read_rx(self, n):
+        return self.xfer(P.cmd_read_rx(n))[1:]
+
+    def select(self, mask):
+        """Send later per-state-machine commands to P.SM0, P.SM1 or P.SM_BOTH."""
+        return self.xfer(P.cmd_select(mask))[0]
+
+    def reset(self):
+        self.ctrl(P.CTRL_SM_RST | P.CTRL_FIFO_CLR)
+        self.status()
+
+    def load(self, program):
+        """Write the program (unused words are never reached, so not padded) and run it."""
+        self.write_imem(0, program)
+        self.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+
+    def stream(self, tx=(), n_rx=0, timeout_s=30):
+        tx, rx = list(tx), []
+        start = time.monotonic()
+        while tx or len(rx) < n_rx:
+            if time.monotonic() - start > timeout_s:
+                raise TimeoutError("%d TX bytes unsent, %d/%d RX bytes" % (len(tx), len(rx), n_rx))
+            st = self.status()
+            if st & (P.ST_TX_OVF | P.ST_RX_UDF):
+                raise RuntimeError("FIFO error, status 0x%02x" % st)
+            if tx and not st & P.ST_TX_FULL:
+                n = min(len(tx), P.FIFO_DEPTH if st & P.ST_TX_EMPTY else 1)
+                self.write_tx(tx[:n])
+                tx = tx[n:]
+            if len(rx) < n_rx and not st & P.ST_RX_EMPTY:
+                rx += self.read_rx(1)
+        return rx
+
+    def preload(self, frame):
+        self.ctrl(0)
+        self.write_tx(frame[: P.FIFO_DEPTH])
+        self.ctrl(P.CTRL_RUN)
+        return frame[P.FIFO_DEPTH:]
+
+    def i2c_transaction(self, writes=(), reads=0):
+        frame, n_rx = P.i2c_frame(writes, reads)
+        rx = self.stream(self.preload(frame), n_rx)
+        return P.i2c_decode(rx, len(writes), reads)
+
+    def spi_transfer(self, data):
+        return self.stream(self.preload(P.spi_frame(data)), len(data))
+
+
+class Rig:
+    def __init__(self):
+        self.stp = Stp()
+        self.a = JtagHost(self.stp, CS_A)
+        self.b = JtagHost(self.stp, CS_B)
+
+    def probe(self):
+        p = int(self.stp.run("probe"))
+        return {
+            "a_uo": p & 0xFF, "b_uo": (p >> 8) & 0xFF, "miso": (p >> 16) & 1, "sda": (p >> 17) & 1,
+            "a_running": (p >> 20) & 1, "b_running": (p >> 23) & 1, "sw": (p >> 24) & 3, "rst_n": (p >> 26) & 1,
+        }
+
+    def fresh(self, link=LINK_NONE, usb=False):
+        """Reset both chips (the JTAG reset source), JTAG host in charge, link set,
+        and (usb) both chips on the rig's internal USB bus."""
+        extra = (link << 4) | (USB_BUS if usb else 0)
+        self.stp.run("src %d" % (IDLE | RESET | extra))
+        time.sleep(0.05)
+        self.stp.run("src %d" % (IDLE | extra))
+        time.sleep(0.05)
+
+
+def check(cond, what):
+    if not cond:
+        raise AssertionError(what)
+
+
+ADDR = 0x52
+
+
+def test_reset_state(rig):
+    rig.fresh()
+    p = rig.probe()
+    check(p["rst_n"] == 1, "rig still in reset")
+    check(p["a_uo"] == 0xFF and p["b_uo"] == 0xFF, "pins reset high: A 0x%02x B 0x%02x" % (p["a_uo"], p["b_uo"]))
+    check(not p["a_running"] and not p["b_running"], "both chips halted")
+    check(p["sda"] == 1, "SDA idles high")
+
+
+def test_status(rig):
+    rig.fresh()
+    for name, chip in (("A", rig.a), ("B", rig.b)):
+        st = chip.status()
+        check(st == P.STATUS_AFTER_RESET, "chip %s status 0x%02x" % (name, st))
+    rig.a.ctrl(P.CTRL_RUN)
+    p = rig.probe()
+    check(p["a_running"] and not p["b_running"], "only chip A runs")
+
+
+def test_uart_loopback(rig):
+    rig.fresh(LINK_UART)
+    rig.a.load(P.UART_TX)
+    rig.b.load(P.UART_RX)
+    data = [0x48, 0x65, 0x00, 0xFF]
+    rig.a.stream(data)
+    got = rig.b.stream(n_rx=len(data))
+    check(got == data, "B received %r" % got)
+
+
+def test_spi_loopback(rig):
+    rig.fresh(LINK_SPI)
+    rig.a.load(P.SPI_CONTROLLER)
+    rig.b.load(P.SPI_TARGET)
+    rig.b.write_tx([0x11, 0x22, 0x33])
+    got = rig.a.spi_transfer([0xCA, 0xFE, 0x99])
+    check(got == [0x11, 0x22, 0x33], "controller read %r" % got)
+    got = rig.b.stream(n_rx=3)
+    check(got == [0xCA, 0xFE, 0x99], "target received %r" % got)
+
+
+def test_i2c_loopback(rig):
+    """Two transactions back to back: the target finds each STOP itself."""
+    rig.fresh(LINK_I2C)
+    rig.a.load(P.I2C_CONTROLLER)
+    rig.b.load(P.I2C_TARGET)
+    for writes in ([ADDR << 1, 0x10], [ADDR << 1, 0x9C]):
+        acks, _ = rig.a.i2c_transaction(writes)
+        check(acks == [True] * len(writes), "ACKs %r" % acks)
+        got = rig.b.stream(n_rx=len(writes))
+        check(got == writes, "target received %r" % got)
+    check(rig.probe()["sda"] == 1, "SDA released after STOP")
+
+
+def test_jmp_pin_upper_imem(rig):
+    """A program in words 20-24 (WRITE_IMEM 0x5a) follows chip B's pin 0 with JMP PIN0."""
+    rig.fresh(LINK_SPI)  # chip A ui_in[0] = chip B uo_out[0]
+    rig.a.write_imem(20, [
+        P.jmp(23, P.PIN0),       # 20
+        P.set_(P.PINS, 0x01),    # 21: pin low
+        P.jmp(20),               # 22
+        P.set_(P.PINS, 0x02),    # 23: pin high
+        P.jmp(20),               # 24
+    ])
+    rig.a.write_imem(0, [P.jmp(20)])
+    rig.a.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    for level in (0, 1, 0):
+        rig.b.load([P.set_(P.PINS, level), P.jmp(1)])
+        a_uo = rig.probe()["a_uo"]
+        check(a_uo == (0x02 if level else 0x01), "B pin 0 = %d, A pins 0x%02x" % (level, a_uo))
+
+
+def test_two_sm_uarts(rig):
+    """Two UARTs per chip, on the SPI link's A->B wires: chip A sends on pin 0
+    (SM0) and pin 2 (SM1, pin base 2, its own IMEM bank); chip B receives on
+    both, SM1 sharing SM0's copy of UART_RX. All four state machines start
+    together and the two byte streams stay apart."""
+    rig.fresh(LINK_SPI)  # b.ui[2:0] <- a.uo[2:0]
+    a, b = rig.a, rig.b
+    a.write_imem(0, P.UART_TX)              # SM0, bank 0
+    a.select(P.SM1)
+    a.write_imem(0, P.UART_TX)              # SM1, bank 1
+    a.xfer(P.cmd_smcfg(base=2, bank=1))
+    a.xfer(P.cmd_owner(1 << 2))
+    b.write_imem(0, P.UART_RX)
+    b.select(P.SM1)
+    b.xfer(P.cmd_smcfg(base=2, bank=0))     # SM1 runs bank 0 too
+
+    d0, d1 = [0x48, 0x69, 0x00, 0xFF, 0x5A], [0x0F, 0xA5, 0x33, 0x80, 0x01]
+    b.select(P.SM_BOTH)
+    b.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    a.select(P.SM0)
+    a.write_tx(d0)
+    a.select(P.SM1)
+    a.write_tx(d1)
+    a.select(P.SM_BOTH)
+    a.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)      # both transmitters start on one clock
+
+    got = {}
+    for mask in (P.SM0, P.SM1):
+        b.select(mask)
+        got[mask] = b.stream(n_rx=len(d0))
+        st = b.status()
+        check(st & P.ST_RUNNING and st & P.ST_RX_EMPTY, "chip B SM%d status 0x%02x" % (mask - 1, st))
+    check(got[P.SM0] == d0, "pin 0 UART received %r" % got[P.SM0])
+    check(got[P.SM1] == d1, "pin 2 UART received %r" % got[P.SM1])
+    a.select(P.SM0)
+    b.select(P.SM0)
+
+
+def test_two_sm_irq(rig):
+    """IRQ flags between state machines: on chip A, SM0 raises IRQ 0 on each
+    rising edge of its pin 0 (chip B's pin 0) and waits until it is taken; SM1
+    (pins 4-7) takes each one with WAIT 1 IRQ and shows a count on uo_out[7:4].
+    The count must go up by exactly one per edge."""
+    rig.fresh(LINK_SPI)  # a.ui[0] <- b.uo[0]
+    a, b = rig.a, rig.b
+    b.load([P.set_(P.PINS, 0), P.jmp(1)])
+    a.write_imem(0, [
+        P.wait(1, 0),
+        P.irq(0),
+        P.wait_irq(0, 0),       # until SM1 has taken it
+        P.wait(0, 0),
+        P.jmp(0),
+    ])
+    a.select(P.SM1)
+    a.write_imem(0, [
+        P.set_(P.X, 31),
+        P.wait_irq(1, 0),
+        P.jmp(3, P.X_DEC),
+        P.mov(P.PINS, P.X, P.MOV_INVERT),   # count = 31 - X on SM1 pins 0-3
+        P.jmp(1),
+    ])
+    a.xfer(P.cmd_smcfg(base=4, bank=1))
+    a.xfer(P.cmd_owner(0xF0))
+    a.select(P.SM_BOTH)
+    a.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    a.select(P.SM0)
+    check(rig.probe()["a_uo"] >> 4 == 0xF, "SM1 pins should still be at reset (high)")
+    for n in range(1, 6):
+        b.load([P.set_(P.PINS, 1), P.jmp(1)])
+        b.load([P.set_(P.PINS, 0), P.jmp(1)])
+        a_uo = rig.probe()["a_uo"]
+        check(a_uo >> 4 == n, "after %d edges SM1 counted %d (A pins 0x%02x)" % (n, a_uo >> 4, a_uo))
+        check(a_uo & 0x0F == 0x0F, "SM0's pins 0-3 changed: 0x%02x" % a_uo)
+
+
+SM_HZ = {0: 1_000_000, 1: 5_000_000, 2: 12_500_000, 3: 25_000_000}
+
+
+def test_usb_enumeration(rig):
+    """USB as state machine programs (host/usbpio.py): chip A (USB host) runs a
+    GET_DESCRIPTOR control read and SET_ADDRESS on chip B (USB device) over the
+    rig's internal low-speed USB bus. Needs a state machine clock of 12.5 MHz or
+    more (SW[1:0] = 10 or 11)."""
+    sw = rig.probe()["sw"]
+    if sw < 2:
+        return "SKIP (USB needs SW[1:0] = 10 or 11)"
+    rig.fresh(usb=True)
+    host = lambda gen: UP.run(gen, rig.a.xfer)  # noqa: E731
+    dev = lambda gen: UP.run(gen, rig.b.xfer)   # noqa: E731
+    h, d = UP.Host(SM_HZ[sw]), UP.Device(SM_HZ[sw])
+    dev(d.setup())
+    host(h.setup())
+
+    get_desc = U.setup_packet(0x80, U.GET_DESCRIPTOR, U.DESC_DEVICE << 8, 0, 8)
+    res = host(h.transaction(U.token(U.PID_SETUP, 0, 0), U.data(U.PID_DATA0, get_desc)))
+    check(res == (UP.RES_OK, U.handshake(U.PID_ACK)), "SETUP: %r" % (res,))
+    rec = dev(d.received())
+    check(rec and rec[0] == U.PID_SETUP and U.check(rec[2]) == (U.PID_DATA0, get_desc),
+          "device got %r" % (rec,))
+    dev(d.accept())
+
+    res = host(h.transaction(U.token(U.PID_IN, 0, 0)))
+    check(res == (UP.RES_OK, U.handshake(U.PID_NAK)), "IN before arming: %r" % (res,))
+    desc = [0x12, 0x01, 0x10, 0x01, 0x00, 0x00, 0x00, 0x08]
+    dev(d.arm(U.data(U.PID_DATA1, desc)))
+    res, reply = host(h.transaction(U.token(U.PID_IN, 0, 0)))
+    check(res == UP.RES_OK and U.check(reply) == (U.PID_DATA1, desc), "IN: %r %r" % (res, reply))
+    check(dev(d.in_done()), "device IN not acknowledged")
+
+    res = host(h.transaction(U.token(U.PID_OUT, 0, 0), U.data(U.PID_DATA1, [])))
+    check(res == (UP.RES_OK, U.handshake(U.PID_ACK)), "status stage: %r" % (res,))
+    dev(d.received())
+    dev(d.accept())
+
+    set_addr = U.setup_packet(0x00, U.SET_ADDRESS, 0x23)
+    res = host(h.transaction(U.token(U.PID_SETUP, 0, 0), U.data(U.PID_DATA0, set_addr)))
+    check(res == (UP.RES_OK, U.handshake(U.PID_ACK)), "SET_ADDRESS: %r" % (res,))
+    dev(d.received())
+    dev(d.accept())
+    dev(d.arm(U.data(U.PID_DATA1, [])))
+    res = host(h.transaction(U.token(U.PID_IN, 0, 0)))
+    check(res == (UP.RES_OK, U.data(U.PID_DATA1, [])), "SET_ADDRESS status: %r" % (res,))
+    dev(d.set_address(0x23))
+    check(host(h.transaction(U.token(U.PID_IN, 0, 0)))[0] == UP.RES_TIMEOUT, "old address still answers")
+    res = host(h.transaction(U.token(U.PID_IN, 0x23, 0)))
+    check(res == (UP.RES_OK, U.handshake(U.PID_NAK)), "new address: %r" % (res,))
+
+
+TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
+         test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
+         test_usb_enumeration]
+
+
+def main():
+    rig = Rig()
+    print("SW[1:0] = %s" % format(rig.probe()["sw"], "02b"))
+    failed = skipped = 0
+    try:
+        for test in TESTS:
+            t0 = time.monotonic()
+            try:
+                note = test(rig)
+                skipped += note is not None
+                print("%-26s %s (%.1f s)" % (test.__name__, note or "PASS", time.monotonic() - t0))
+            except Exception as e:
+                failed += 1
+                print("%-26s FAIL: %s" % (test.__name__, e))
+    finally:
+        rig.stp.run("src %d" % 0x0C)  # hand the host back to the header
+        rig.stp.close()
+    print("%d passed, %d failed, %d skipped" % (len(TESTS) - failed - skipped, failed, skipped))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

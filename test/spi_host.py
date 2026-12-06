@@ -42,7 +42,12 @@ HALF = 5
 
 
 def _drive(dut, cs_n, mosi=0, sck=0):
-    dut.uio_in.value = (cs_n << PIN_CS_N) | (mosi << PIN_MOSI) | (sck << PIN_SCK)
+    """Set the SPI pins (uio_in[3:0]), keeping whatever drives uio_in[7:4]."""
+    try:
+        keep = int(dut.uio_in.value) & ~0xF
+    except ValueError:  # not driven yet
+        keep = 0
+    dut.uio_in.value = keep | (cs_n << PIN_CS_N) | (mosi << PIN_MOSI) | (sck << PIN_SCK)
 
 
 def spi_idle(dut):

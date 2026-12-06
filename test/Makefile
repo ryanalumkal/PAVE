@@ -46,7 +46,7 @@ ifeq ($(TB),tb_pair)
 SIM_BUILD := $(SIM_BUILD)_pair
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v
 COCOTB_RESULTS_FILE = results_pair.xml
-COCOTB_TEST_MODULES = test_protocols
+COCOTB_TEST_MODULES = test_protocols,test_usb
 else ifeq ($(TB),tb_de1soc)
 SIM_BUILD := $(SIM_BUILD)_de1soc
 VERILOG_SOURCES += $(PWD)/../fpga/pio_pair.v $(PWD)/../fpga/de1soc/de1soc_top.v
@@ -57,9 +57,9 @@ else
 # test and test_scoreboard poke internal signals, so gate level runs only the
 # port-level tests in test_gl and test_spi.
 ifneq ($(GATES),yes)
-COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi
+COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features
 else
-COCOTB_TEST_MODULES = test_gl,test_spi
+COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features
 endif
 endif
 

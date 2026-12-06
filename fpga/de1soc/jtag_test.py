@@ -697,11 +697,110 @@ def test_eth_two_chips(rig):
     check(got == (fr, True), "64-byte frame at %.1f ms per bit: %r" % (20e3 * slow / SM_HZ[sw], got))
 
 
+# ---------------------------------------------------------------------------
+# SRAM instruction memory, EXEC handshake, event bus, ALU (the improvements)
+# ---------------------------------------------------------------------------
+
+
+def test_imem_bank7_and_live_write(rig):
+    """Word 8 of bank 7 (the upper half of the SRAM), reached by a far jump;
+    then a WRITE_IMEM while it runs, picked up by the running program."""
+    rig.fresh()
+    a = rig.a
+    a.xfer(P.cmd_smcfg(bank=7))
+    a.write_imem(8, [P.set_(P.PINS, 0x17), P.jmp(9)])
+    a.xfer(P.cmd_smcfg(bank=0))
+    a.write_imem(0, [P.set_(P.X, P.far_code(7, 8)), P.mov(P.PC, P.X, P.MOV_BITREV)])
+    a.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    check(rig.probe()["a_uo"] == 0x17, "bank 7 ran: 0x%02x" % rig.probe()["a_uo"])
+    # home bank 7 (it runs there already, so SMCFG doesn't move it), then
+    # rewrite the word it sits on (JMP 9) while it runs
+    a.xfer(P.cmd_smcfg(bank=7))
+    a.write_imem(9, [P.set_(P.PINS, 0x0B), P.jmp(10)])
+    check(rig.probe()["a_uo"] == 0x0B, "rewritten word ran: 0x%02x" % rig.probe()["a_uo"])
+
+
+def test_exec_handshake(rig):
+    """Per-state-machine EXEC registers: a pending WAIT refuses the next EXEC."""
+    rig.fresh()
+    a = rig.a
+    r = a.xfer(P.cmd_exec(P.wait_event(1, 2), check=True))
+    check(r[3] == 0x01, "WAIT pending on SM0: %r" % r)
+    r = a.xfer(P.cmd_exec(P.set_(P.PINS, 0), check=True))
+    check(r[3] == 0x11, "second EXEC refused: %r" % r)
+    check(rig.probe()["a_uo"] == 0xFF, "refused SET didn't run")
+    a.xfer(P.cmd_event(set_=0x04))
+    check(a.xfer(P.cmd_exec_status())[1] == 0x10, "released, refusal reported")
+    check(a.xfer(P.cmd_exec_status())[1] == 0x00, "refusal cleared")
+
+
+def test_event_and_barrier(rig):
+    """All four state machines (both blocks) start together on a global event,
+    then meet at the barrier: pins 0-3 (one per state machine) fall together."""
+    rig.fresh()
+    a = rig.a
+    for k, sm in enumerate((P.SM0, P.SM1, P.SM2, P.SM3)):
+        a.select(sm)
+        a.xfer(P.cmd_smcfg(base=k, bank=k & 1))
+        a.write_imem(0, [P.wait_event(1, 7, keep=True), P.set_(P.X, 3 * k),
+                         P.jmp(2, P.X_DEC, delay=7), P.wait_sync(), P.set_(P.PINS, 0), P.jmp(5)])
+    a.xfer(P.cmd_owner(*P.owner_masks({0: 0, 1: 1, 2: 2, 3: 3})))
+    a.xfer(P.cmd_sync(0xF))
+    a.select(P.SM_ALL)
+    a.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    a.select(P.SM0)
+    check(rig.probe()["a_uo"] & 0x0F == 0x0F, "all waiting")
+    a.xfer(P.cmd_event(set_=0x80))
+    check(rig.probe()["a_uo"] & 0x0F == 0x00, "all released: 0x%02x" % rig.probe()["a_uo"])
+    check(a.xfer(P.cmd_sync(0xF))[1] == 0x00, "barrier state consumed")
+    check(a.xfer(P.cmd_event_read())[1] == 0x80, "keep left the flag set")
+
+
+def test_uart_into_channel(rig):
+    """Chip A's UART TX -> chip B's UART RX on SM0, which pushes into byte
+    channel 1 instead of its RX FIFO; SM3 (the other block) pulls the channel
+    and pushes to its RX FIFO for the host. No host in between on chip B."""
+    rig.fresh(LINK_UART)
+    a, b = rig.a, rig.b
+    b.select(P.SM3)
+    b.xfer(P.cmd_smcfg(bank=1))
+    b.write_imem(0, [P.pull(), P.mov(P.ISR, P.OSR), P.push(), P.jmp(0)])
+    b.xfer(P.cmd_route(pull_ch=1))
+    b.ctrl(P.CTRL_SM_RST | P.CTRL_RUN)
+    b.select(P.SM0)
+    b.xfer(P.cmd_route(push_ch=1))
+    b.load(P.UART_RX)
+    a.load(P.UART_TX)
+    data = [0x31, 0xC4, 0x00, 0xFF, 0x5A]
+    a.stream(data)
+    b.select(P.SM3)
+    got = b.stream(n_rx=len(data))
+    check(got == data, "SM3 received %r" % got)
+
+
+def test_alu_skip(rig):
+    """ADD / SUB / XOR / OR / AND / CMP / INC / DEC and SKIP on the chip."""
+    rig.fresh()
+    a = rig.a
+    a.load([
+        P.set_(P.X, 5), P.set_(P.Y, 3), P.add(), P.mov(P.ISR, P.X), P.push(),   # 8
+        P.sub(), P.mov(P.ISR, P.X), P.push(),                                     # 5
+        P.xor(), P.or_(), P.and_(), P.mov(P.ISR, P.X), P.push(),                   # 3
+        P.cmp(), P.skip(P.SKIP_EQ), P.set_(P.X, 0), P.inc(P.X), P.dec(P.Y),
+        P.cmp(P.Y, P.X), P.skip(P.SKIP_GE), P.set_(P.X, 9), P.mov(P.ISR, P.X), P.push(),  # 9
+        P.jmp(23),
+    ])
+    got = a.stream(n_rx=4)
+    check(got == [8, 5, 3, 9], "ALU results %r" % got)
+
+
 TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
          test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
          test_usb_enumeration, test_can_two_chips, test_can_arbitration,
          test_usb_and_can_together, test_i2c_long_and_exact_bytes, test_uart_formats,
-         test_jtag_two_chips, test_swd_two_chips, test_ps2_two_chips, test_eth_two_chips]
+         test_jtag_two_chips, test_swd_two_chips, test_ps2_two_chips, test_eth_two_chips,
+         test_imem_bank7_and_live_write, test_exec_handshake, test_event_and_barrier,
+         test_uart_into_channel, test_alu_skip]
 
 if len(sys.argv) > 1:  # run only the named tests
     TESTS = [t for t in TESTS if any(name in t.__name__ for name in sys.argv[1:])]

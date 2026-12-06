@@ -52,19 +52,29 @@ CMD_AUX = 0x70     # | 0 seed {hi, lo}, 1 RAND mask, 2 jitter mask, 3 timer pres
                    #   4 matcher setup, 5 readback only, 8-11 matcher rule 0-3; data
                    #   bytes return {tripped rules, hit rules} (see cmd_rule())
 CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
+CMD_EVENT = 0x81   # then {set, clear}: global event flags; replies are the flags
+CMD_SYNC = 0x82    # then the barrier mask; replies {released[3:0], arrived[3:0]}
+CMD_CHAN = 0x83    # then channels to flush; replies {full[3:0], empty[3:0]}
 CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
 CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
                    #   (one setup per block, shared by its two state machines; no reset)
 CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
-CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
+CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [6,4:3] IMEM bank, [5] FIFO transactions
+CMD_PINCTL = 0xC1  # then 1 byte: [2:0] side-set pin, [3] release PINDIRS while halted, [4] input map on
+CMD_INMAP = 0xC2   # then 3 bytes, LSB first: SM pin i reads physical pin map[3i+2:3i]
+CMD_ROUTE = 0xC3   # then 1 byte: PUSH to / PULL from a byte channel instead of the FIFOs
 CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
 CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
                    #   a following byte returns the IRQ flags {block 1, block 0}
 CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
-                   #   (one EXEC register for all four: a pending EXEC runs the latest one)
+                   #   (each has its own EXEC register; a pending one refuses a new EXEC);
+                   #   each data byte replies {refused[3:0], pending[3:0]}
+CMD_EXEC_STATUS = 0xF1  # each data byte replies {refused[3:0], pending[3:0]}, then clears refused
 
 # Four state machines in two blocks (SM0-SM1 block 0, SM2-SM3 block 1; each
-# block has its own 128-word instruction memory and four IRQ flags). SELECT
+# block has its own 256-word instruction memory (eight banks of 32) and four
+# IRQ flags; eight global event flags, a barrier and four byte channels are
+# shared by all four). SELECT
 # picks which ones the per-state-machine commands (WRITE_IMEM, WRITE_TX,
 # READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG, EXEC) go to; STATUS and
 # READ_RX read the lowest-numbered selected one.
@@ -117,11 +127,66 @@ def cmd_select(mask):
 
 def cmd_smcfg(base=0, bank=None, txn=False):
     """Pin base (state machine pin i is physical pin (i + base) mod 8), home
-    IMEM bank (0-3; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
+    IMEM bank (0-7; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
     writes it and a CTRL reset starts there) and FIFO transactions (SET FIFO)
     of the selected state machine(s)."""
-    assert bank in (0, 1, 2, 3), "give the bank: SMCFG sets every field"
-    return [CMD_SMCFG, (base & 7) | (bank << 3) | (int(bool(txn)) << 5)]
+    assert bank in range(8), "give the bank: SMCFG sets every field"
+    return [CMD_SMCFG, (base & 7) | ((bank & 3) << 3) | (int(bool(txn)) << 5) | ((bank >> 2) << 6)]
+
+
+def cmd_pinctl(side_pin=1, release_on_halt=False, in_map=False):
+    """Side-set pin (a state machine pin, 1 after reset); release_on_halt: the
+    state machine's PINDIRS read as 0 while it is halted, so the pads it
+    drives let go (and drive again when it runs); in_map: inputs come through
+    the INMAP table instead of the pin base rotation."""
+    return [CMD_PINCTL, (side_pin & 7) | (int(bool(release_on_halt)) << 3) | (int(bool(in_map)) << 4)]
+
+
+def cmd_inmap(pins):
+    """Input map: state machine pin i reads physical pin pins[i] (8 entries;
+    takes effect with cmd_pinctl(in_map=True))."""
+    assert len(pins) == 8 and all(0 <= p < 8 for p in pins)
+    m = sum(p << (3 * i) for i, p in enumerate(pins))
+    return [CMD_INMAP, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF]
+
+
+def cmd_route(push_ch=None, pull_ch=None):
+    """Byte channels: the selected state machine's PUSHes go to channel push_ch
+    (0-3) instead of its RX FIFO, and/or its PULLs come from channel pull_ch
+    instead of its TX FIFO. None: its own FIFO."""
+    v = 0
+    if push_ch is not None:
+        v |= (push_ch & 3) | 4
+    if pull_ch is not None:
+        v |= ((pull_ch & 3) << 4) | 0x40
+    return [CMD_ROUTE, v]
+
+
+def cmd_event(set_=0, clear=0):
+    """Set, then clear, global event flags (bit f = flag f; a set wins). Reply
+    [1] is the flags before."""
+    return [CMD_EVENT, set_ & 0xFF, clear & 0xFF]
+
+
+def cmd_event_read():
+    """Reply[1] is the eight global event flags."""
+    return [CMD_EVENT, 0x00]  # sets nothing (and no clear byte): just the readback
+
+
+def cmd_sync(mask):
+    """Barrier mask: bit k = SM k takes part in WAIT SYNC (0: barrier off).
+    Reply[1] is {released[3:0], arrived[3:0]}."""
+    return [CMD_SYNC, mask & 0xF]
+
+
+def cmd_chan(flush=0):
+    """Flush byte channels (bit c = channel c). Reply[1] is {full[3:0], empty[3:0]}."""
+    return [CMD_CHAN, flush & 0xF]
+
+
+def cmd_exec_status():
+    """Reply[1] is {refused[3:0], pending[3:0]} (bit k = SM k); reading clears refused."""
+    return [CMD_EXEC_STATUS, 0x00]
 
 
 def cmd_irq_flags(mask=1):
@@ -130,10 +195,12 @@ def cmd_irq_flags(mask=1):
     return [CMD_SELECT | (mask & 15), 0x00]
 
 
-def cmd_exec(instr):
+def cmd_exec(instr, check=False):
     """The selected state machines run instr once, next, even while halted; the
-    PC doesn't advance (a jump still jumps)."""
-    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF]
+    PC doesn't advance (a jump still jumps). Each has its own EXEC register: one
+    still pending (a WAIT that hasn't released) refuses it. check: one more
+    byte, whose reply ([3]) is {refused[3:0], pending[3:0]} after this EXEC."""
+    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF] + ([0x00] if check else [])
 
 
 def cmd_owner(sm1_pins=0, block1_pins=None):
@@ -250,11 +317,16 @@ def cmd_timer(prescale=0):
     return [CMD_AUX | 3, prescale & 7]
 
 
-def cmd_matcher(irq=None, halt=False):
-    """What a tripped rule does: set IRQ flag irq (0-3) and/or halt the state
-    machine. Also clears the tripped-rule flags (cmd_match_read())."""
-    v = (0 if irq is None else 4 | (irq & 3)) | (8 if halt else 0)
-    return [CMD_AUX | 4, v]
+def cmd_matcher(irq=None, halt=False, event=None):
+    """What a tripped rule does: set block IRQ flag irq (0-3), or global event
+    flag event (0-7: any state machine, either block, can wait on it), and/or
+    halt the state machine. Also clears the tripped-rule flags (cmd_match_read())."""
+    assert irq is None or event is None, "one flag: a block IRQ or a global event"
+    if event is not None:
+        v = 4 | 16 | (event & 3) | ((event >> 2 & 1) << 5)
+    else:
+        v = 0 if irq is None else 4 | (irq & 3)
+    return [CMD_AUX | 4, v | (8 if halt else 0)]
 
 
 MATCH_ANY = 15  # rule position: any byte of the frame
@@ -334,13 +406,33 @@ def jmp(addr, cond=ALWAYS, delay=0, side=None):
     return encode(OP_JMP, cond, addr, ds(delay, side))
 
 
-WAIT_GPIO, WAIT_BIT, WAIT_IRQ = 0, 1, 2  # WAIT sources
-IRQ_FLAGS = 4  # shared by both state machines
+WAIT_GPIO, WAIT_BIT, WAIT_IRQ, WAIT_SYNC = 0, 1, 2, 3  # WAIT sources
+IRQ_FLAGS = 4  # shared by both state machines of a block
+EVENT_FLAGS = 8  # global: shared by all four state machines and the host
 
 
 def irq(flag, clear=False, delay=0, side=None):
     """IRQ SET / IRQ CLEAR flag (0-3)."""
     return encode(OP_IRQ, (1 << 1) if clear else 0, flag & 3, ds(delay, side))
+
+
+def event(flag, clear=False, delay=0, side=None):
+    """Set / clear global event flag (0-7), which every state machine sees."""
+    return encode(OP_IRQ, (1 << 1) if clear else 0, 16 | (flag & 7), ds(delay, side))
+
+
+def wait_event(pol, flag, keep=False, delay=0, side=None):
+    """WAIT 1 EV flag: stall until global event flag (0-7) is set, then clear
+    it (keep=True leaves it set, so several state machines can start on one
+    event). WAIT 0 EV flag: stall until it is clear."""
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, 16 | (8 if keep else 0) | (flag & 7),
+                  ds(delay, side))
+
+
+def wait_sync(delay=0, side=None):
+    """WAIT SYNC: stall at the barrier until every state machine in the SYNC
+    mask (cmd_sync()) is there; they all leave on the same clock edge."""
+    return encode(OP_WAIT, (1 << 2) | WAIT_SYNC, 0, ds(delay, side))
 
 
 def call(addr, delay=0, side=None):
@@ -353,10 +445,11 @@ def ret(delay=0, side=None):
     return encode(OP_IRQ, 0b110, 0, ds(delay, side))
 
 
-def wait_irq(pol, flag, delay=0, side=None):
-    """WAIT 1 IRQ flag: stall until the flag is set, then clear it.
+def wait_irq(pol, flag, keep=False, delay=0, side=None):
+    """WAIT 1 IRQ flag: stall until the flag is set, then clear it (unless keep).
     WAIT 0 IRQ flag: stall until it is clear."""
-    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, flag & 3, ds(delay, side))
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, (8 if keep else 0) | (flag & 3),
+                  ds(delay, side))
 
 
 def wait_bit(realign=False, delay=0, side=None):
@@ -396,6 +489,44 @@ def set_(dest, value, delay=0, side=None):
     return encode(OP_SET, dest, value, ds(delay, side))
 
 
+# ALU (MOV destination 4): d = d op s. Operand pairs: (X, Y), (Y, X), (X, ISR),
+# (X, OSR); INC / DEC take X, Y, ISR or OSR. Each sets the flags Z (result 0)
+# and C (ADD / INC: carry out; SUB / CMP / DEC: no borrow, d >= s; logic: 0),
+# which SKIP tests.
+ALU_ADD, ALU_SUB, ALU_AND, ALU_OR, ALU_XOR, ALU_CMP, ALU_INC, ALU_DEC = range(8)
+_ALU_PAIRS = {(X, Y): 0, (Y, X): 1, (X, ISR): 2, (X, OSR): 3}
+_ALU_TARGETS = {X: 0, Y: 1, ISR: 2, OSR: 3}
+
+
+def alu(op, dst=X, src=Y, delay=0, side=None):
+    if op in (ALU_INC, ALU_DEC):
+        form = _ALU_TARGETS[dst]
+    else:
+        assert (dst, src) in _ALU_PAIRS, "ALU operands: X,Y  Y,X  X,ISR  X,OSR"
+        form = _ALU_PAIRS[(dst, src)]
+    return encode(OP_MOV, 4, (op << 2) | form, ds(delay, side))
+
+
+def add(dst=X, src=Y, **kw): return alu(ALU_ADD, dst, src, **kw)
+def sub(dst=X, src=Y, **kw): return alu(ALU_SUB, dst, src, **kw)
+def and_(dst=X, src=Y, **kw): return alu(ALU_AND, dst, src, **kw)
+def or_(dst=X, src=Y, **kw): return alu(ALU_OR, dst, src, **kw)
+def xor(dst=X, src=Y, **kw): return alu(ALU_XOR, dst, src, **kw)
+def cmp(dst=X, src=Y, **kw): return alu(ALU_CMP, dst, src, **kw)
+def inc(reg=X, **kw): return alu(ALU_INC, reg, **kw)
+def dec(reg=X, **kw): return alu(ALU_DEC, reg, **kw)
+
+
+# SKIP cond: skip the next instruction if the flags say so (after CMP d, s:
+# EQ d == s, NE, GE d >= s, LT d < s, GT d > s, LE d <= s; unsigned)
+SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC, SKIP_GT, SKIP_LE, SKIP_ALWAYS, SKIP_NEVER = range(8)
+SKIP_EQ, SKIP_NE, SKIP_GE, SKIP_LT = SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC
+
+
+def skip(cond, delay=0, side=None):
+    return encode(OP_IRQ, 0b111, cond & 7, ds(delay, side))
+
+
 def set_osr(value, side=None):
     """SET OSR, imm8 (OSR full): the delay field carries the top 3 bits, so no delay."""
     field = (value >> 5) & 7
@@ -415,14 +546,14 @@ def padded(program):
     return program + [jmp(i) for i in range(len(program), IMEM_DEPTH)]
 
 
-IMEM_BANKS = 4  # 128 words: four banks of 32
+IMEM_BANKS = 8  # 256 words: eight banks of 32
 
 
 def far_code(bank, pc):
     """SET X value for a far jump with MOV PC, ::X to word pc (0, 8, 16 or 24) of bank."""
     assert pc % 8 == 0, "MOV PC, ::X reaches words 0, 8, 16 and 24 of a bank"
-    addr = (bank << 5) | pc  # bits 6:3 come from X bits 1:4
-    return sum(((addr >> (6 - i)) & 1) << (i + 1) for i in range(4))
+    addr = (bank << 5) | pc  # bits 7:3 come from X bits 0:4
+    return sum(((addr >> (7 - i)) & 1) << i for i in range(5))
 
 
 class Asm:

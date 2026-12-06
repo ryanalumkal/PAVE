@@ -33,7 +33,7 @@ module tt_um_ryanalumkal (
   wire [15:0] host_imem_wdata;
   wire        host_tx_wr_en, host_rx_rd_en;
   wire  [7:0] host_tx_wdata;
-  wire [15:0] host_exec_word;  // EXEC's instruction, one for all four state machines
+  wire  [3:0] exec_pend;      // each state machine's EXEC register holds an instruction
   wire  [7:0] pincfg;
   // OWNER: physical pin k is driven by state machine {owner_hi[k], owner_lo[k]}
   wire  [7:0] owner_lo, owner_hi;
@@ -44,6 +44,26 @@ module tt_um_ryanalumkal (
   wire  [7:0] rx_rdata0, rx_rdata1, rx_rdata2, rx_rdata3;
   wire  [7:0] aux_rdata0, aux_rdata1, aux_rdata2, aux_rdata3;
   wire  [3:0] irq_b0, irq_b1;
+
+  // Event bus (event_bus): per state machine k at bits [w*k +: w]
+  wire  [7:0] ev;
+  wire [31:0] ev_set, ev_clr, ch_push_data, ch_rdata;
+  wire  [3:0] sync_rel, sync_arr, sync_arrive, sync_take, sm_reset;
+  wire  [3:0] ch_push_req, ch_pull_req, ch_full_k, ch_empty_k, ch_full, ch_empty;
+  wire  [7:0] ch_push_ch, ch_pull_ch;
+  wire  [7:0] host_ev_set, host_ev_clr;
+  wire  [3:0] sync_mask, ch_flush;
+
+  event_bus bus (
+    .clk(clk), .rst_n(rst_n),
+    .sm_ev_set(ev_set), .sm_ev_clr(ev_clr), .sm_arrive(sync_arrive), .sm_take(sync_take),
+    .sm_reset(sm_reset), .push_req(ch_push_req), .push_ch(ch_push_ch), .push_data(ch_push_data),
+    .pull_req(ch_pull_req), .pull_ch(ch_pull_ch),
+    .host_ev_set(host_ev_set), .host_ev_clr(host_ev_clr), .sync_mask(sync_mask), .ch_flush(ch_flush),
+    .ev(ev), .arrived(sync_arr), .released(sync_rel),
+    .ch_full_k(ch_full_k), .ch_empty_k(ch_empty_k), .ch_rdata_k(ch_rdata),
+    .ch_full(ch_full), .ch_empty(ch_empty)
+  );
 
   // Physical pins: uo_out, and the pads of pins 0-3
   wire [7:0] pins_out, pins_oe;
@@ -116,7 +136,14 @@ module tt_um_ryanalumkal (
     .host_imem_wdata(host_imem_wdata),
     .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
     .host_rx_rd({host_rx_rd_en && rsel == 2'd1, host_rx_rd_en && rsel == 2'd0}),
-    .host_exec_word(host_exec_word),
+    .exec_pend(exec_pend[1:0]),
+    .ev(ev), .ev_set(ev_set[15:0]), .ev_clr(ev_clr[15:0]),
+    .sync_rel(sync_rel[1:0]), .sync_arrive(sync_arrive[1:0]), .sync_take(sync_take[1:0]),
+    .sm_reset(sm_reset[1:0]),
+    .ch_push_req(ch_push_req[1:0]), .ch_push_ch(ch_push_ch[3:0]),
+    .ch_push_data(ch_push_data[15:0]), .ch_full(ch_full_k[1:0]),
+    .ch_pull_req(ch_pull_req[1:0]), .ch_pull_ch(ch_pull_ch[3:0]),
+    .ch_empty(ch_empty_k[1:0]), .ch_rdata(ch_rdata[15:0]),
     .out0(out0), .out1(out1), .oe0(oe0), .oe1(oe1), .irq(irq_b0),
     .running(running[1:0]), .tx_full(tx_full[1:0]), .tx_drained(tx_drained[1:0]),
     .rx_full(rx_full[1:0]), .rx_empty(rx_empty[1:0]), .rx_rdata0(rx_rdata0), .rx_rdata1(rx_rdata1),
@@ -131,7 +158,14 @@ module tt_um_ryanalumkal (
     .host_imem_wdata(host_imem_wdata),
     .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
     .host_rx_rd({host_rx_rd_en && rsel == 2'd3, host_rx_rd_en && rsel == 2'd2}),
-    .host_exec_word(host_exec_word),
+    .exec_pend(exec_pend[3:2]),
+    .ev(ev), .ev_set(ev_set[31:16]), .ev_clr(ev_clr[31:16]),
+    .sync_rel(sync_rel[3:2]), .sync_arrive(sync_arrive[3:2]), .sync_take(sync_take[3:2]),
+    .sm_reset(sm_reset[3:2]),
+    .ch_push_req(ch_push_req[3:2]), .ch_push_ch(ch_push_ch[7:4]),
+    .ch_push_data(ch_push_data[31:16]), .ch_full(ch_full_k[3:2]),
+    .ch_pull_req(ch_pull_req[3:2]), .ch_pull_ch(ch_pull_ch[7:4]),
+    .ch_empty(ch_empty_k[3:2]), .ch_rdata(ch_rdata[31:16]),
     .out0(out2), .out1(out3), .oe0(oe2), .oe1(oe3), .irq(irq_b1),
     .running(running[3:2]), .tx_full(tx_full[3:2]), .tx_drained(tx_drained[3:2]),
     .rx_full(rx_full[3:2]), .rx_empty(rx_empty[3:2]), .rx_rdata0(rx_rdata2), .rx_rdata1(rx_rdata3),
@@ -175,11 +209,20 @@ module tt_um_ryanalumkal (
     .imem_wdata(host_imem_wdata),
     .tx_wr_en  (host_tx_wr_en),
     .tx_wdata  (host_tx_wdata),
-    .exec_word (host_exec_word),
+    .exec_pend (exec_pend),
     .rx_rd_en  (host_rx_rd_en),
     .sel       (host_sel),
     .irq       ({irq_b1, irq_b0}),
     .pincfg    (pincfg),
+    .ev        (ev),
+    .sync_arrived (sync_arr),
+    .sync_released(sync_rel),
+    .ch_full   (ch_full),
+    .ch_empty  (ch_empty),
+    .ev_set    (host_ev_set),
+    .ev_clr    (host_ev_clr),
+    .sync_mask (sync_mask),
+    .ch_flush  (ch_flush),
     .owner_lo  (owner_lo),
     .owner_hi  (owner_hi),
     .host_cmd  (host_cmd),
@@ -211,7 +254,7 @@ module tt_um_ryanalumkal (
 endmodule
 
 
-// One PIO block: two state machines, their 128-word instruction memory (four
+// One PIO block: two state machines, their 256-word instruction memory (eight
 // banks of 32) and four IRQ flags. Each state machine starts in its home bank
 // (SMCFG; the first bank 0 and the second bank 1 by default) and can far jump
 // into any other (MOV PC / OUT PC), so a program can be up to 128 words, or the
@@ -235,7 +278,23 @@ module pio_block (
   input  wire        host_tx_wr,
   input  wire  [7:0] host_tx_wdata,
   input  wire  [1:0] host_rx_rd,     // READ_RX pops this state machine's RX FIFO
-  input  wire [15:0] host_exec_word, // EXEC's instruction (spi_host_if)
+  output wire  [1:0] exec_pend,      // EXEC register full, per state machine
+  // Event bus (event_bus), per state machine packed {sm1, sm0}
+  input  wire  [7:0] ev,
+  output wire [15:0] ev_set,
+  output wire [15:0] ev_clr,
+  input  wire  [1:0] sync_rel,
+  output wire  [1:0] sync_arrive,
+  output wire  [1:0] sync_take,
+  output wire  [1:0] sm_reset,
+  output wire  [1:0] ch_push_req,
+  output wire  [3:0] ch_push_ch,
+  output wire [15:0] ch_push_data,
+  input  wire  [1:0] ch_full,
+  output wire  [1:0] ch_pull_req,
+  output wire  [3:0] ch_pull_ch,
+  input  wire  [1:0] ch_empty,
+  input  wire [15:0] ch_rdata,
   output wire  [7:0] out0,           // physical pins (rotated by the pin base)
   output wire  [7:0] out1,
   output wire  [7:0] oe0,
@@ -253,8 +312,9 @@ module pio_block (
 );
 
   wire  [4:0] pc0, pc1;
-  wire  [1:0] bank0, bank1;  // the bank each state machine runs now
-  wire  [1:0] home0, home1;  // SMCFG banks: WRITE_IMEM targets
+  wire  [2:0] bank0, bank1;  // the bank each state machine runs now
+  wire  [2:0] home0, home1;  // SMCFG banks: WRITE_IMEM targets
+  wire  [7:0] fetch0, fetch1;  // {bank, pc} each state machine runs next
   wire  [2:0] base0, base1;  // pin base: SM pin i is physical pin (i + base) mod 8
   wire  [7:0] smo0, smo1, smoe0, smoe1;  // state machine pins (not rotated)
   wire  [3:0] irq_set0, irq_set1, irq_clr0, irq_clr1;
@@ -263,63 +323,36 @@ module pio_block (
   // IMEM write port: no reset, so a program survives rst_n. Writes are allowed
   // while running (like RP2040 PIO). WRITE_IMEM writes the bank of every
   // selected state machine.
-  wire  [3:0] imem_bank_we;
+  wire  [7:0] imem_bank_we;
   wire  [4:0] imem_addr;
   wire [15:0] imem_wdata;
 `ifdef FORMAL
   // Formal: the solver may write any word to any address on any cycle. That is
   // a superset of what the SPI host can do, so properties must hold for ANY
   // program, including one rewritten while running.
-  (* anyseq *) reg  [3:0] f_imem_bank_we;
+  (* anyseq *) reg  [7:0] f_imem_bank_we;
   (* anyseq *) reg  [4:0] f_imem_addr;
   (* anyseq *) reg [15:0] f_imem_wdata;
   assign imem_bank_we = f_imem_bank_we;
   assign imem_addr    = f_imem_addr;
   assign imem_wdata   = f_imem_wdata;
 `else
-  assign imem_bank_we = {4{host_imem_we}} &
-                        (({4{host_sel[0]}} & (4'd1 << home0)) | ({4{host_sel[1]}} & (4'd1 << home1)));
+  assign imem_bank_we = {8{host_imem_we}} &
+                        (({8{host_sel[0]}} & (8'd1 << home0)) | ({8{host_sel[1]}} & (8'd1 << home1)));
   assign imem_addr    = host_imem_addr;
   assign imem_wdata   = host_imem_wdata;
 `endif
 
-`ifdef IMEM_LATCH
-  // Latches (half the area of flip-flops, and no hold multiplexer). A word's
-  // latch is open for the clock cycle after its write strobe: the strobe goes
-  // through one more flip-flop (bank_we_q, glitch-free), and the address and
-  // data, which the SPI interface holds until the next write (128+ cycles
-  // later), are stable from before the latch opens until after it closes.
-  reg [3:0] bank_we_q;
-  always @(posedge clk or negedge rst_n) begin
-    if (!rst_n) bank_we_q <= 4'd0;
-    else        bank_we_q <= imem_bank_we;
-  end
-  wire [16*128-1:0] imem_flat;
-  genvar gw;
-  generate
-    for (gw = 0; gw < 128; gw = gw + 1) begin : word
-      wire       open = bank_we_q[gw / 32] && (imem_addr == gw % 32);
-      reg [15:0] q;
-      /* verilator lint_off LATCH */
-      always @(*) if (open) q = imem_wdata;
-      /* verilator lint_on LATCH */
-      assign imem_flat[16*gw +: 16] = q;
-    end
-  endgenerate
-  wire [15:0] instr0 = imem_flat[16*{bank0, pc0} +: 16];
-  wire [15:0] instr1 = imem_flat[16*{bank1, pc1} +: 16];
-`else
-  // Flip-flops (formal, FPGA and the RTL testbench)
-  reg  [15:0] instruction_memory [0:127];
-  always @(posedge clk) begin
-    if (imem_bank_we[0]) instruction_memory[{2'd0, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[1]) instruction_memory[{2'd1, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[2]) instruction_memory[{2'd2, imem_addr}] <= imem_wdata;
-    if (imem_bank_we[3]) instruction_memory[{2'd3, imem_addr}] <= imem_wdata;
-  end
-  wire [15:0] instr0 = instruction_memory[{bank0, pc0}];
-  wire [15:0] instr1 = instruction_memory[{bank1, pc1}];
-`endif
+  // The block's instruction memory and the fetch unit that feeds both state
+  // machines from it (see imem_fetch)
+  wire [15:0] instr0, instr1;
+  wire        instr_ok0, instr_ok1;
+  imem_fetch imem (
+    .clk(clk), .rst_n(rst_n),
+    .fetch0(fetch0), .fetch1(fetch1), .cur0({bank0, pc0}), .cur1({bank1, pc1}),
+    .wr_bank_we(imem_bank_we), .wr_addr(imem_addr), .wr_data(imem_wdata),
+    .instr0(instr0), .instr1(instr1), .ok0(instr_ok0), .ok1(instr_ok1)
+  );
 
   // Pin mapping. Each state machine has 8 pins, rotated by its pin base onto
   // the 8 physical pins, so a program written for pins 0-1 runs on pins 4-5
@@ -339,6 +372,17 @@ module pio_block (
       rotr = t[7:0];
     end
   endfunction
+  // INMAP (PINCTL[4]): state machine pin i reads physical pin map[3i+2:3i]
+  function [7:0] inmap(input [7:0] v, input [23:0] m);
+    integer i;
+    begin
+      for (i = 0; i < 8; i = i + 1) inmap[i] = v[m[3*i +: 3]];
+    end
+  endfunction
+  wire [23:0] in_map0, in_map1;
+  wire        in_map_on0, in_map_on1;
+  wire  [7:0] smi0 = in_map_on0 ? inmap(sm_in, in_map0) : rotr(sm_in, base0);
+  wire  [7:0] smi1 = in_map_on1 ? inmap(sm_in, in_map1) : rotr(sm_in, base1);
   assign out0 = rotl(smo0, base0);
   assign out1 = rotl(smo1, base1);
   assign oe0  = rotl(smoe0, base0);
@@ -373,35 +417,51 @@ module pio_block (
     else        irq <= (irq & ~(irq_clr0 | irq_clr1)) | irq_set0 | irq_set1;
   end
 
-  pio_sm #(.BANK_RESET(2'd0)) sm0 (
-    .clk(clk), .rst_n(rst_n), .instr(instr0), .pc(pc0), .bank(bank0), .home_bank(home0), .base(base0),
-    .sm_in(rotr(sm_in, base0)), .pins_out(smo0), .pins_oe(smoe0),
+  pio_sm #(.BANK_RESET(3'd0)) sm0 (
+    .clk(clk), .rst_n(rst_n), .instr(instr0), .instr_ok(instr_ok0), .pc(pc0), .bank(bank0),
+    .fetch_addr(fetch0), .home_bank(home0), .base(base0),
+    .sm_in(smi0), .pins_out(smo0), .pins_oe_out(smoe0),
+    .in_map(in_map0), .in_map_on(in_map_on0),
     .irq(irq), .irq_set(irq_set0), .irq_clr(irq_clr0),
+    .ev(ev), .ev_set(ev_set[8*0 +: 8]), .ev_clr(ev_clr[8*0 +: 8]),
+    .sync_rel(sync_rel[0]), .sync_arrive(sync_arrive[0]), .sync_take(sync_take[0]),
+    .ch_push_req(ch_push_req[0]), .ch_push_ch(ch_push_ch[2*0 +: 2]),
+    .ch_push_data(ch_push_data[8*0 +: 8]), .ch_full(ch_full[0]),
+    .ch_pull_req(ch_pull_req[0]), .ch_pull_ch(ch_pull_ch[2*0 +: 2]),
+    .ch_empty(ch_empty[0]), .ch_rdata(ch_rdata[8*0 +: 8]), .sm_reset(sm_reset[0]),
     .host_en(host_sel[0]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
     .host_pair(host_pair),
     .host_tx_wr(host_tx_wr && host_sel[0]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd[0]), .exec_word(host_exec_word),
+    .host_rx_rd(host_rx_rd[0]), .exec_pending(exec_pend[0]),
     .crc_poly(crc_poly), .crc_init(crc_init), .crc_check(crc_check),
     .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
-    .running(running[0]), .tx_full(tx_full[0]), .tx_empty(tx_empty0), .tx_drained(tx_drained[0]),
-    .rx_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0),
+    .running(running[0]), .tx_full(tx_full[0]), .tx_fifo_empty(tx_empty0), .tx_drained(tx_drained[0]),
+    .rx_fifo_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0),
     .aux_rdata(aux_rdata0)
   );
 
-  pio_sm #(.BANK_RESET(2'd1)) sm1 (
-    .clk(clk), .rst_n(rst_n), .instr(instr1), .pc(pc1), .bank(bank1), .home_bank(home1), .base(base1),
-    .sm_in(rotr(sm_in, base1)), .pins_out(smo1), .pins_oe(smoe1),
+  pio_sm #(.BANK_RESET(3'd1)) sm1 (
+    .clk(clk), .rst_n(rst_n), .instr(instr1), .instr_ok(instr_ok1), .pc(pc1), .bank(bank1),
+    .fetch_addr(fetch1), .home_bank(home1), .base(base1),
+    .sm_in(smi1), .pins_out(smo1), .pins_oe_out(smoe1),
+    .in_map(in_map1), .in_map_on(in_map_on1),
     .irq(irq), .irq_set(irq_set1), .irq_clr(irq_clr1),
+    .ev(ev), .ev_set(ev_set[8*1 +: 8]), .ev_clr(ev_clr[8*1 +: 8]),
+    .sync_rel(sync_rel[1]), .sync_arrive(sync_arrive[1]), .sync_take(sync_take[1]),
+    .ch_push_req(ch_push_req[1]), .ch_push_ch(ch_push_ch[2*1 +: 2]),
+    .ch_push_data(ch_push_data[8*1 +: 8]), .ch_full(ch_full[1]),
+    .ch_pull_req(ch_pull_req[1]), .ch_pull_ch(ch_pull_ch[2*1 +: 2]),
+    .ch_empty(ch_empty[1]), .ch_rdata(ch_rdata[8*1 +: 8]), .sm_reset(sm_reset[1]),
     .host_en(host_sel[1]), .host_cmd(host_cmd), .host_data(host_data), .host_op(host_op),
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
     .host_pair(host_pair),
     .host_tx_wr(host_tx_wr && host_sel[1]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd[1]), .exec_word(host_exec_word),
+    .host_rx_rd(host_rx_rd[1]), .exec_pending(exec_pend[1]),
     .crc_poly(crc_poly), .crc_init(crc_init), .crc_check(crc_check),
     .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
-    .running(running[1]), .tx_full(tx_full[1]), .tx_empty(tx_empty1), .tx_drained(tx_drained[1]),
-    .rx_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1),
+    .running(running[1]), .tx_full(tx_full[1]), .tx_fifo_empty(tx_empty1), .tx_drained(tx_drained[1]),
+    .rx_fifo_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1),
     .aux_rdata(aux_rdata1)
   );
 
@@ -418,21 +478,41 @@ endmodule
 // FIFOs, bit clock, line coder and CRC unit, and its host registers. The
 // instruction memory, pins and IRQ flags live in the top level.
 module pio_sm #(
-  parameter [1:0] BANK_RESET = 2'd0  // the IMEM bank this state machine runs after reset
+  parameter [2:0] BANK_RESET = 3'd0  // the IMEM bank this state machine runs after reset
 ) (
   input  wire        clk,
   input  wire        rst_n,
   input  wire [15:0] instr,     // IMEM word at {bank, pc}
+  input  wire        instr_ok,  // instr really is the word at {bank, pc} (see imem_fetch)
   output reg   [4:0] pc,
-  output reg   [1:0] bank,      // the IMEM bank running now (far jumps change it)
-  output reg   [1:0] home_bank, // SMCFG bank: where WRITE_IMEM writes, and reset starts
+  output reg   [2:0] bank,      // the IMEM bank running now (far jumps change it)
+  output wire  [7:0] fetch_addr, // {bank, pc} after this clock edge: the IMEM read address
+  output reg   [2:0] home_bank, // SMCFG bank: where WRITE_IMEM writes, and reset starts
   output reg   [2:0] base,      // pin base (the top level rotates the pins by it)
-  input  wire  [7:0] sm_in,     // input pins, already rotated by base
+  input  wire  [7:0] sm_in,     // input pins, already mapped (pin base or input map)
   output reg   [7:0] pins_out,
-  output reg   [7:0] pins_oe,   // PINDIRS
+  output wire  [7:0] pins_oe_out, // PINDIRS, released while halted if PINCTL says so
+  output reg  [23:0] in_map,    // INMAP: state machine pin i reads physical pin in_map[3i+2:3i]
+  output wire        in_map_on, // ... instead of the pin base rotation
   input  wire  [3:0] irq,       // shared IRQ flags
   output wire  [3:0] irq_set,
   output wire  [3:0] irq_clr,
+  // Event bus (event_bus): global flags, barrier, byte channels
+  input  wire  [7:0] ev,
+  output wire  [7:0] ev_set,
+  output wire  [7:0] ev_clr,
+  input  wire        sync_rel,  // the barrier released this state machine
+  output wire        sync_arrive,
+  output wire        sync_take,
+  output wire        ch_push_req,
+  output wire  [1:0] ch_push_ch,
+  output wire  [7:0] ch_push_data,
+  input  wire        ch_full,
+  output wire        ch_pull_req,
+  output wire  [1:0] ch_pull_ch,
+  input  wire        ch_empty,
+  input  wire  [7:0] ch_rdata,
+  output wire        sm_reset,  // CTRL state machine reset (the event bus drops its barrier state)
   // Host bus from spi_host_if: host_cmd pulses with a command byte (host_op,
   // host_arg from it), host_data with each following byte (host_idx counts
   // them; with host_pair set it is the low byte of {host_hi, host_byte}).
@@ -449,7 +529,7 @@ module pio_sm #(
   input  wire        host_tx_wr,
   input  wire  [7:0] host_tx_wdata,
   input  wire        host_rx_rd,
-  input  wire [15:0] exec_word,  // EXEC: the host's instruction (shared, in spi_host_if)
+  output reg         exec_pending, // the EXEC register holds an instruction to run
   // CRC setup, shared by the block's state machines (in pio_block)
   input  wire [31:0] crc_poly,     // setup A, left-aligned
   input  wire [31:0] crc_init,
@@ -459,14 +539,19 @@ module pio_sm #(
   input  wire [15:0] crc_check_b,
   output reg         running,
   output wire        tx_full,
-  output wire        tx_empty,   // nothing left to PULL
+  output wire        tx_fifo_empty, // the TX FIFO has nothing left to PULL
   output wire        tx_drained, // nothing unread or held (TX_EMPTY in the host's STATUS)
-  output wire        rx_full,
+  output wire        rx_fifo_full,  // the RX FIFO is full (STATUS)
   output wire        rx_empty,
   output wire  [7:0] rx_rdata,
   output wire  [7:0] aux_rdata  // AUX readback: matcher {mt_seen, mt_hits}
 );
 
+  reg [7:0] pins_oe;  // PINDIRS
+  // PINCTL[3]: while the state machine is halted its PINDIRS read as 0, so
+  // bidirectional pads it drives are released (and drive again on resume)
+  assign pins_oe_out = (pinctl[3] && !running) ? 8'h00 : pins_oe;
+  assign in_map_on   = pinctl[4];
   reg [7:0] osr;
   reg [7:0] isr;
   reg [7:0] x;
@@ -497,12 +582,16 @@ module pio_sm #(
   reg   [7:0] rand_mask;  // 0x71: IN RAND reads lfsr[7:0] & rand_mask
   reg   [2:0] jit_mask;   // 0x72: extra delay lfsr[10:8] & jit_mask after each instruction
   reg   [2:0] tmr_pre;    // 0x73: the timer counts once every 2^tmr_pre cycles
-  reg   [3:0] mt_cfg;     // 0x74: {halt on trip, IRQ on trip, IRQ flag[1:0]}
+  reg   [5:0] mt_cfg;     // 0x74: {flag[2], global, halt on trip, IRQ on trip, flag[1:0]}
   // 0x78-0x7B: rule r's value, mask and {enable, -, trip, chain, pos}, 8 or 7
   // bits per rule (rule r at bits 8r / 7r)
   reg  [31:0] mt_val, mt_mask;
   reg  [27:0] mt_rcfg;  // {enable, trip, chain, pos[3:0]} per rule
   wire        mt_halt;        // a rule tripped with halt on: stop running
+  // SMCFG sub-commands (0xC1-0xC3): pins and channels
+  reg   [4:0] pinctl;   // 0xC1: [2:0] side-set pin, [3] release PINDIRS while halted, [4] input map on
+  reg   [6:0] route;    // 0xC3: [1:0] PUSH channel, [2] PUSH to it, [5:4] PULL channel, [6] PULL from it
+  localparam [23:0] IN_MAP_IDENTITY = 24'hFAC688;  // pin i reads pin i
 
   wire hcmd  = host_en && host_cmd;
   wire hdata = host_en && host_data;
@@ -523,7 +612,10 @@ module pio_sm #(
       rand_mask <= 8'hFF;
       jit_mask  <= 3'd0;
       tmr_pre   <= 3'd0;
-      mt_cfg    <= 4'd0;
+      mt_cfg    <= 6'd0;
+      pinctl    <= 5'd1;   // side-set on pin 1
+      in_map    <= IN_MAP_IDENTITY;
+      route     <= 7'd0;
       mt_val    <= 32'd0;
       mt_mask   <= 32'd0;
       mt_rcfg   <= 28'd0;
@@ -537,7 +629,7 @@ module pio_sm #(
         4'd1: rand_mask <= host_byte;
         4'd2: jit_mask  <= host_byte[2:0];
         4'd3: tmr_pre   <= host_byte[2:0];
-        4'd4: mt_cfg    <= host_byte[3:0];
+        4'd4: mt_cfg    <= host_byte[5:0];
         default: ;
       endcase
       if (haux && host_arg[3]) case (host_idx)
@@ -563,11 +655,17 @@ module pio_sm #(
           if (host_idx == 5'd0) linecfg[7:0]  <= host_byte;
           if (host_idx == 5'd1) linecfg[11:8] <= host_byte[3:0];
         end
-        CMD_SMCFG: if (host_idx == 5'd0) begin
-          base      <= host_byte[2:0];
-          home_bank <= host_byte[4:3];
-          txn       <= host_byte[5];
-        end
+        CMD_SMCFG: case (host_arg)
+          4'd0: if (host_idx == 5'd0) begin
+            base      <= host_byte[2:0];
+            home_bank <= {host_byte[6], host_byte[4:3]};
+            txn       <= host_byte[5];
+          end
+          4'd1: if (host_idx == 5'd0) pinctl <= host_byte[4:0];
+          4'd2: if (host_idx < 5'd3) in_map[8*host_idx[1:0] +: 8] <= host_byte;  // LSB first
+          4'd3: if (host_idx == 5'd0) route <= host_byte[6:0];
+          default: ;
+        endcase
         default: ;  // CRC: pio_block; EXEC: spi_host_if holds the word; AUX: above
       endcase
     end
@@ -581,19 +679,28 @@ module pio_sm #(
   wire        sm_exec = (running && sm_tick) || sm_step;
 
   // EXEC: the host's instruction runs in place of the next one fetched, once,
-  // even while the state machine is halted. It doesn't advance the PC.
-  wire        host_exec = hdata && (host_op == CMD_EXEC) && host_pair;
-  wire        host_bank = hdata && (host_op == CMD_SMCFG) && (host_idx == 5'd0);
-  reg         exec_pending;
+  // even while the state machine is halted. It doesn't advance the PC. Each
+  // state machine has an EXEC register of its own, with a valid bit
+  // (exec_pending) that stays set until the instruction completes (a WAIT
+  // run by EXEC keeps it until it releases). An EXEC that arrives while one is
+  // pending is refused, not overwritten: spi_host_if flags it (EXEC replies).
+  wire        host_exec = hdata && (host_op == CMD_EXEC) && (host_arg == 4'd0) && host_pair;
+  wire        host_bank = hdata && (host_op == CMD_SMCFG) && (host_arg == 4'd0) &&
+                          (host_idx == 5'd0);
+  reg  [15:0] exec_reg;
+  always @(posedge clk) begin
+    if (host_exec && !exec_pending) exec_reg <= {host_hi, host_byte};
+  end
 
   // Current instruction
-  wire [15:0] instr_reg = exec_pending ? exec_word : instr;
+  wire [15:0] instr_reg = exec_pending ? exec_reg : instr;
 
   // Common fields
   wire [2:0] opcode         = instr_reg[15:13];
   // [12:8] delay/side-set: [12] side-set enable, [11] side-set value for
   // pin 1 (uo_out[1]), [10:8] delay cycles after the instruction completes
   wire       side_en        = instr_reg[12];
+  wire [2:0] side_pin       = pinctl[2:0];  // PINCTL (pin 1 after reset)
   wire       side_val       = instr_reg[11];
   wire [2:0] delay          = instr_reg[10:8];
 
@@ -625,9 +732,13 @@ module pio_sm #(
 
   // 16-entry FIFOs: room for a whole low-speed USB packet
   localparam FIFO_AW = 4;
-  // The TX FIFO stores in latches in the ASIC (IMEM_LATCH): its only writer is
-  // the SPI host, which holds tx_wdata for 64+ clocks after each write.
+  // The TX FIFO stores in latches in the ASIC (FIFO_LATCH; IMEM_LATCH implies
+  // it): its only writer is the SPI host, which holds tx_wdata for 64+ clocks
+  // after each write.
 `ifdef IMEM_LATCH
+  `define FIFO_LATCH
+`endif
+`ifdef FIFO_LATCH
   localparam TX_LATCH = 1;
 `else
   localparam TX_LATCH = 0;
@@ -640,7 +751,10 @@ module pio_sm #(
   // Delay counter: while nonzero the SM idles (counting down) instead of
   // fetching. An instruction issues when the SM runs and no delay is pending.
   reg  [3:0] delay_cnt;  // delay (0-7) plus jitter (0-7)
-  wire       issue = (sm_exec || exec_pending) && !sm_rst && (delay_cnt == 4'd0);
+  // (an IMEM word not fetched yet holds the state machine back a cycle; EXEC
+  // doesn't need one)
+  wire       issue = (sm_exec || exec_pending) && !sm_rst && (delay_cnt == 4'd0) &&
+                     (instr_ok || exec_pending) && !crc_hold;
   // PC after an instruction that doesn't jump (an EXEC leaves it alone)
   wire [4:0] pc_inc = exec_pending ? pc : pc + 5'd1;
 
@@ -651,16 +765,31 @@ module pio_sm #(
   wire set_osr  = (opcode == 3'b111) && (dest == 3'b111);
   wire set_fifo = issue && (opcode == 3'b111) && (dest == 3'b110);
 
+  // ROUTE: PUSH into a byte channel instead of the RX FIFO, PULL from one
+  // instead of the TX FIFO (event_bus). The program sees the channel as its
+  // FIFO: full / empty, blocking and status reads included.
+  wire       route_push = route[2];
+  wire       route_pull = route[6];
+  wire       tx_empty, rx_full;  // what the program sees: its FIFO or its channel
+  assign     tx_empty   = route_pull ? ch_empty : tx_fifo_empty;
+  assign     rx_full    = route_push ? ch_full  : rx_fifo_full;
+  wire [7:0] pull_data  = route_pull ? ch_rdata : tx_rdata;
+  wire       pull_want  = issue && (opcode == 3'b100) && push_pull_dir && !(flag_6 && !osr_empty);
+  wire       push_want  = issue && (opcode == 3'b100) && !push_pull_dir && !(flag_6 && !isr_full);
+  assign     ch_pull_req = route_pull && pull_want;
+  assign     ch_push_req = route_push && push_want;
+  assign     ch_pull_ch  = route[5:4];
+  assign     ch_push_ch  = route[1:0];
+  assign     ch_push_data = isr;
+
   // SM FIFO side-effects are combinational so the FIFO updates on the same edge
-  wire pull_do = issue && (opcode == 3'b100) && push_pull_dir
-                 && !(flag_6 && !osr_empty) && !tx_empty;
-  wire push_do = issue && (opcode == 3'b100) && !push_pull_dir
-                 && !(flag_6 && !isr_full) && !rx_full;
+  wire pull_do = pull_want && !tx_empty;
+  wire push_do = push_want && !rx_full;
 
   wire       tx_wr_en = host_tx_wr;
   wire [7:0] tx_wdata = host_tx_wdata;
-  wire       tx_rd_en = pull_do;
-  wire       rx_wr_en = push_do;
+  wire       tx_rd_en = pull_do && !route_pull;
+  wire       rx_wr_en = push_do && !route_push;
   wire [7:0] rx_wdata = isr;
   wire       rx_rd_en = host_rx_rd;
 
@@ -673,7 +802,7 @@ module pio_sm #(
     .data_in (tx_wdata),
     .data_out(tx_rdata),
     .full    (tx_full),
-    .empty   (tx_empty),
+    .empty   (tx_fifo_empty),
     .drained (tx_drained),
     .rd_hold   (txn),
     .rd_commit (set_fifo && set_data[2]),
@@ -692,7 +821,7 @@ module pio_sm #(
     .rd_en   (rx_rd_en),
     .data_in (rx_wdata),
     .data_out(rx_rdata),
-    .full    (rx_full),
+    .full    (rx_fifo_full),
     .empty   (rx_empty),
     .drained (),
     .rd_hold   (1'b0),
@@ -868,6 +997,14 @@ module pio_sm #(
   wire [31:0] crc_poly_n  = crc_sel ? {crc_poly_b, 16'd0}  : crc_poly;
   wire [31:0] crc_check_n = crc_sel ? {crc_check_b, 16'd0} : crc_check;
   wire        crc_ok    = (crc == crc_check_n) && !lc_err;
+  // an instruction that uses the CRC (see crc_busy): OUT PINS / IN PINS with
+  // the feed on, SET CRC, MOV from CRC_OK or CRC
+  wire        crc_use   = ((opcode == 3'b011) && (dest == 3'b000) && crc_feed[0]) ||
+                          ((opcode == 3'b010) && (src_high == 3'b000) && crc_feed[1]) ||
+                          ((opcode == 3'b111) && (dest == 3'b011)) ||
+                          ((opcode == 3'b101) && (dest != 3'b100) && (mov_op != 2'b11) &&
+                           (mov_src == 3'b100 || mov_src == 3'b101));
+  wire        crc_hold  = crc_busy && crc_use;
   wire        set_crc   = issue && (opcode == 3'b111) && (dest == 3'b011);
   wire        crc_out   = issue && (opcode == 3'b011) && (dest == 3'b000) && crc_feed[0];
   wire        crc_in    = issue && (opcode == 3'b010) && (src_high == 3'b000) && crc_feed[1];
@@ -877,15 +1014,53 @@ module pio_sm #(
     crc_step = {c[30:0], 1'b0} ^ ((d ^ c[31]) ? poly : 32'd0);
   endfunction
 
-  reg [31:0] crc_fed;
-  integer    ci;
+  // Serial CRC datapath: one Galois step per clock. The first bit of a feed
+  // is taken at once (so a 1-bit OUT / IN PINS, what the protocol programs
+  // use, updates the CRC exactly as an 8-bit-wide datapath would); the rest of
+  // a wider feed waits in crc_q and goes in one bit per clock after it. While
+  // bits wait (crc_busy), an instruction that uses the CRC (a feed, SET CRC,
+  // MOV from CRC or CRC_OK) holds, like a fetch that isn't ready: it doesn't
+  // issue, so it adds a cycle per queued bit. CRC_PARALLEL builds the 8-bit
+  // datapath instead (about 9k um^2 more per state machine), which never holds.
+  wire [7:0] crc_seq;   // the feed's bits in CRC order: bit i goes in i-th
+  // IN PINS takes the highest of its n bits first: left-align, then reverse
+  wire [7:0] crc_in_al = crc_bits_in << (4'd8 - in_count);
+  assign crc_seq = crc_out ? osr : {crc_in_al[0], crc_in_al[1], crc_in_al[2], crc_in_al[3],
+                                    crc_in_al[4], crc_in_al[5], crc_in_al[6], crc_in_al[7]};
+`ifdef CRC_PARALLEL
+  wire        crc_busy = 1'b0;
+  reg  [31:0] crc_fed;
+  integer     ci;
   always @(*) begin
     crc_fed = crc;
     for (ci = 0; ci < 8; ci = ci + 1)
-      if (ci < in_count)
-        crc_fed = crc_step(crc_fed, crc_poly_n,
-                           crc_out ? osr[ci] : crc_bits_in[in_count - 1 - ci]);
+      if (ci < in_count) crc_fed = crc_step(crc_fed, crc_poly_n, crc_seq[ci]);
   end
+  wire        crc_drain   = 1'b0;
+  wire [31:0] crc_drained = crc;
+`else
+  reg   [6:0] crc_q;    // bits still to go in, next at bit 0
+  reg   [2:0] crc_qn;   // ... how many
+  wire        crc_busy    = crc_qn != 3'd0;
+  wire [31:0] crc_fed     = crc_step(crc, crc_poly_n, crc_seq[0]);
+  wire        crc_drain   = crc_busy;
+  wire [31:0] crc_drained = crc_step(crc, crc_poly_n, crc_q[0]);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      crc_q  <= 7'd0;
+      crc_qn <= 3'd0;
+    end else if (sm_rst) begin
+      crc_q  <= 7'd0;
+      crc_qn <= 3'd0;
+    end else if (crc_out || crc_in) begin  // (only issues while not busy)
+      crc_q  <= crc_seq[7:1];
+      crc_qn <= in_count[2:0] - 3'd1;  // 8 bits: 7 wait
+    end else if (crc_busy) begin
+      crc_q  <= {1'b0, crc_q[6:1]};
+      crc_qn <= crc_qn - 3'd1;
+    end
+  end
+`endif
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -904,6 +1079,8 @@ module pio_sm #(
       end else if (set_data[3]) crc <= {crc[23:0], 8'd0};
     end else if (crc_out || crc_in) begin
       crc <= crc_fed;
+    end else if (crc_drain) begin
+      crc <= crc_drained;
     end
   end
 
@@ -1001,7 +1178,11 @@ module pio_sm #(
   endgenerate
   wire        mt_tripped = mt_trip != 4'd0;
   assign      mt_halt    = mt_tripped && mt_cfg[3];
-  wire  [3:0] mt_irq     = (mt_tripped && mt_cfg[2]) ? (4'd1 << mt_cfg[1:0]) : 4'd0;
+  // a trip sets block IRQ flag mt_cfg[1:0], or with mt_cfg[4] global event
+  // flag {mt_cfg[5], mt_cfg[1:0]} (another block's state machine can wait on it)
+  wire        mt_flag    = mt_tripped && mt_cfg[2];
+  wire  [3:0] mt_irq     = (mt_flag && !mt_cfg[4]) ? (4'd1 << mt_cfg[1:0]) : 4'd0;
+  wire  [7:0] mt_evbit      = (mt_flag &&  mt_cfg[4]) ? (8'd1 << {mt_cfg[5], mt_cfg[1:0]}) : 8'd0;
   wire        mt_clear   = haux && (host_arg == 4'd4) && (host_idx == 5'd0);
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -1024,13 +1205,21 @@ module pio_sm #(
 
   // WAIT GPIO: stall until pin[index] == polarity. WAIT 1 BIT: stall until a
   // bit clock strobe. WAIT 0 BIT: re-align, no stall. WAIT IRQ: stall until
-  // IRQ flag index[1:0] == polarity; WAIT 1 IRQ also clears the flag. Source 3
-  // is reserved and acts as GPIO.
-  localparam [1:0] WAIT_IRQ = 2'd2;
+  // the flag == polarity: block IRQ flag index[1:0], or with index[4] set
+  // global event flag index[2:0]; WAIT 1 IRQ then clears it, unless index[3]
+  // (keep) is set. WAIT SYNC (source 3): stall at the barrier (event_bus)
+  // until every state machine in the barrier mask is there.
+  localparam [1:0] WAIT_IRQ = 2'd2, WAIT_SYNC = 2'd3;
   wire wait_gpio = sm_in[index[2:0]];
-  wire wait_cond = (wait_src == WAIT_BIT) ? (!wait_pol || bc_pending) :
-                   (wait_src == WAIT_IRQ) ? (irq[index[1:0]] == wait_pol) :
-                                            (wait_gpio == wait_pol);
+  wire irq_flag  = index[4] ? ev[index[2:0]] : irq[index[1:0]];
+  wire wait_cond = (wait_src == WAIT_BIT)  ? (!wait_pol || bc_pending) :
+                   (wait_src == WAIT_IRQ)  ? (irq_flag == wait_pol) :
+                   (wait_src == WAIT_SYNC) ? sync_rel :
+                                             (wait_gpio == wait_pol);
+  wire wait_sync = issue && (opcode == 3'b001) && (wait_src == WAIT_SYNC);
+  assign sync_arrive = wait_sync && !sync_rel;
+  assign sync_take   = wait_sync && sync_rel;
+  assign sm_reset    = sm_rst;
 
   // IRQ (bit 7 clear): set flag index[1:0], or clear it with bit 6 (Clr). Bit 5
   // (RP2040's Wait) is ignored: wait with WAIT 0 IRQ. A CTRL state machine
@@ -1038,14 +1227,20 @@ module pio_sm #(
   // With bit 7 set the opcode is a subroutine call instead (one level, no stack):
   //   bit 6 clear: CALL address (in this bank): link <= the next {bank, pc}
   //   bit 6 set:   RET: jump to link
+  // (index[4] set: global event flag index[2:0] instead)
   wire [3:0] irq_bit  = 4'd1 << index[1:0];
+  wire [7:0] ev_bit   = 8'd1 << index[2:0];
   wire       irq_op   = issue && (opcode == 3'b110) && !instr_reg[7];
   wire       is_call  = instr_reg[7] && !flag_6;
-  reg  [6:0] link;
+  reg  [7:0] link;
   wire       irq_take = issue && (opcode == 3'b001) && (wait_src == WAIT_IRQ) && wait_pol &&
-                        irq[index[1:0]];
-  assign irq_set = ((irq_op && !flag_6) ? irq_bit : 4'd0) | mt_irq;
-  assign irq_clr = sm_rst ? 4'hF : ((irq_op && flag_6) || irq_take) ? irq_bit : 4'd0;
+                        irq_flag && !index[3];
+  wire       blk_set  = irq_op && !flag_6 && !index[4];
+  wire       blk_clr  = ((irq_op && flag_6) || irq_take) && !index[4];
+  assign irq_set = (blk_set ? irq_bit : 4'd0) | mt_irq;
+  assign irq_clr = sm_rst ? 4'hF : blk_clr ? irq_bit : 4'd0;
+  assign ev_set  = ((irq_op && !flag_6 && index[4]) ? ev_bit : 8'd0) | mt_evbit;
+  assign ev_clr  = (((irq_op && flag_6) || irq_take) && index[4]) ? ev_bit : 8'd0;
 
   // Instructions that stall (re-execute next cycle without advancing). The
   // delay only starts once the instruction completes; side-set applies anyway.
@@ -1085,6 +1280,49 @@ module pio_sm #(
     default: mov_status = irq[mov_src[1:0]];
   endcase
 
+  // ALU (MOV destination 4): [4:2] operation, [1:0] operands.
+  //   0 ADD  1 SUB  2 AND  3 OR  4 XOR  5 CMP (SUB, flags only)  6 INC  7 DEC
+  //   binary: 0 X = X op Y   1 Y = Y op X   2 X = X op ISR   3 X = X op OSR
+  //   INC / DEC: 0 X  1 Y  2 ISR  3 OSR (shift counts unchanged)
+  // Every ALU operation sets the flags: Z (result 0) and C (ADD / INC: carry
+  // out; SUB / CMP / DEC: no borrow, so d >= s; logic: 0). SKIP (IRQ encoding,
+  // bits 7:5 = 111) tests them.
+  localparam [2:0] ALU_ADD = 3'd0, ALU_SUB = 3'd1, ALU_AND = 3'd2, ALU_OR = 3'd3,
+                   ALU_XOR = 3'd4, ALU_CMP = 3'd5, ALU_INC = 3'd6, ALU_DEC = 3'd7;
+  wire [2:0] alu_op   = instr_reg[4:2];
+  wire [1:0] alu_form = instr_reg[1:0];
+  wire       alu_unary = alu_op[2] && alu_op[1];  // INC, DEC
+  wire [7:0] alu_d = alu_unary ? ((alu_form == 2'd0) ? x : (alu_form == 2'd1) ? y :
+                                  (alu_form == 2'd2) ? isr : osr)
+                               : ((alu_form == 2'd1) ? y : x);
+  wire [7:0] alu_s = alu_unary ? 8'd1 : (alu_form == 2'd0) ? y : (alu_form == 2'd1) ? x :
+                                        (alu_form == 2'd2) ? isr : osr;
+  wire       alu_sub = (alu_op == ALU_SUB) || (alu_op == ALU_CMP) || (alu_op == ALU_DEC);
+  wire [8:0] alu_sum = {1'b0, alu_d} + {1'b0, alu_sub ? ~alu_s : alu_s} + {8'd0, alu_sub};
+  wire [7:0] alu_res = (alu_op == ALU_AND) ? (alu_d & alu_s) :
+                       (alu_op == ALU_OR)  ? (alu_d | alu_s) :
+                       (alu_op == ALU_XOR) ? (alu_d ^ alu_s) : alu_sum[7:0];
+  wire       alu_c   = (alu_op == ALU_AND || alu_op == ALU_OR || alu_op == ALU_XOR) ? 1'b0 :
+                       alu_sum[8];
+  wire       alu_do  = issue && (opcode == 3'b101) && (dest == 3'b100);
+  reg        flag_z, flag_c;
+
+  // SKIP cond (IRQ encoding with bits 7:5 = 111): skip the next instruction if
+  //   0 Z  1 !Z  2 C (d >= s)  3 !C (d < s)  4 C && !Z (d > s)  5 !C || Z (d <= s)
+  //   6 always  7 never
+  wire       is_skip  = (opcode == 3'b110) && instr_reg[7] && instr_reg[6] && instr_reg[5];
+  reg        skip_cond;
+  always @(*) case (instr_reg[2:0])
+    3'd0: skip_cond = flag_z;
+    3'd1: skip_cond = !flag_z;
+    3'd2: skip_cond = flag_c;
+    3'd3: skip_cond = !flag_c;
+    3'd4: skip_cond = flag_c && !flag_z;
+    3'd5: skip_cond = !flag_c || flag_z;
+    3'd6: skip_cond = 1'b1;
+    default: skip_cond = 1'b0;
+  endcase
+
   wire [7:0] mov_result =
       (mov_op == 2'b01) ? ~mov_src_val :
       (mov_op == 2'b10) ? mov_bitrev   :
@@ -1100,10 +1338,77 @@ module pio_sm #(
       div_cnt <= div_cnt + 16'd1;
   end
 
+  // Next PC and bank. A combinational block of its own because it is also the
+  // IMEM read address: the instruction memory registers the word at
+  // fetch_addr on the same edge the PC takes it, so the word is ready the
+  // cycle the PC points at it (no fetch bubble).
+  wire jmp_taken =
+    (condition == 3'b000) ? 1'b1 :
+    (condition == 3'b001) ? (x == 8'd0) :
+    (condition == 3'b010) ? (x != 8'd0) :
+    (condition == 3'b011) ? (y == 8'd0) :
+    (condition == 3'b100) ? (y != 8'd0) :
+    (condition == 3'b101) ? (x != y) :
+    (condition == 3'b110) ? in_pins[0] :   // PIN0: pin 0 high (decoded while receiving)
+                            in_pins[1];    // PIN1
+  reg [4:0] pc_d;
+  reg [2:0] bank_d;
+  always @(*) begin
+    pc_d   = pc;
+    bank_d = bank;
+    if (sm_rst) begin
+      pc_d   = 5'd0;
+      bank_d = home_bank;
+    end else begin
+      if (issue) begin
+        if (stall)
+          pc_d = pc;
+        else case (opcode)
+          3'b000: pc_d = jmp_taken ? address : pc_inc;                 // JMP
+          3'b011: if (dest == 3'b101) begin                            // OUT PC
+                    pc_d = osr[4:0] & in_mask[4:0];
+                    if (in_count >= 4'd6) bank_d = osr[7:5] & in_mask[7:5];  // far jump
+                  end else pc_d = pc_inc;
+          3'b101: if (dest == 3'b101) {bank_d, pc_d} = mov_result;    // MOV PC: far jump
+                  else pc_d = pc_inc;
+          3'b110: if (!instr_reg[7]) pc_d = pc_inc;                    // IRQ
+                  else if (is_call)  pc_d = address;                   // CALL
+                  else if (is_skip)  pc_d = pc_inc + {4'd0, skip_cond}; // SKIP
+                  else               {bank_d, pc_d} = link;            // RET
+          default: pc_d = pc_inc;
+        endcase
+      end
+      if (host_bank) bank_d = {host_byte[6], host_byte[4:3]};  // SMCFG wins
+    end
+  end
+  assign fetch_addr = {bank_d, pc_d};
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      flag_z <= 1'b0;
+      flag_c <= 1'b0;
+    end else if (sm_rst) begin
+      flag_z <= 1'b0;
+      flag_c <= 1'b0;
+    end else if (alu_do) begin
+      flag_z <= alu_res == 8'd0;
+      flag_c <= alu_c;
+    end
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pc   <= 5'd0;
+      bank <= BANK_RESET;
+    end else begin
+      pc   <= pc_d;
+      bank <= bank_d;
+    end
+  end
+
   // MAIN FSM
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      pc        <= 0;
       osr       <= 0;
       isr       <= 0;
       x         <= 0;
@@ -1113,15 +1418,12 @@ module pio_sm #(
       osr_count <= 0;
       isr_count <= 0;
       delay_cnt <= 0;
-      bank      <= BANK_RESET;
       exec_pending <= 1'b0;
-      link      <= 7'd0;
+      link      <= 8'd0;
     end else if (sm_rst) begin
       // CTRL soft reset: same as rst_n for the SM, IMEM and SPI untouched
-      bank      <= home_bank;
       exec_pending <= 1'b0;
-      link      <= 7'd0;
-      pc        <= 0;
+      link      <= 8'd0;
       osr       <= 0;
       isr       <= 0;
       x         <= 0;
@@ -1136,189 +1438,90 @@ module pio_sm #(
       // Delay cycles after the previous instruction: count down, hold state
       delay_cnt <= delay_cnt - 4'd1;
     end else if (issue) begin
-      // EXECUTE (halted SM holds all state)
+      // EXECUTE (halted SM holds all state). The PC and bank: above.
       case (opcode)
-        3'b000: begin  // JMP
-          case (condition)
-            3'b000: begin
-              pc <= address;
-            end
-            3'b001: begin
-              if (x == 0) pc <= address;
-              else    pc <= pc_inc;
-            end
-            3'b010: begin
-              if (x != 0) begin
-                pc <= address;
-                x  <= x - 1;
-              end else begin
-                pc <= pc_inc;
-              end
-            end
-            3'b011: begin
-              if (y == 0) pc <= address;
-              else    pc <= pc_inc;
-            end
-            3'b100: begin
-              if (y != 0) begin
-                pc <= address;
-                y  <= y - 1;
-              end else begin
-                pc <= pc_inc;
-              end
-            end
-            3'b101: begin
-              if (x != y) pc <= address;
-              else        pc <= pc_inc;
-            end
-            3'b110: begin  // PIN0: jump if pin 0 is high (decoded while receiving)
-              if (in_pins[0]) pc <= address;
-              else          pc <= pc_inc;
-            end
-            3'b111: begin  // PIN1: jump if pin 1 is high
-              if (in_pins[1]) pc <= address;
-              else          pc <= pc_inc;
-            end
-          endcase
-        end
-
-        3'b001: begin  // WAIT
-          if (wait_cond)
-            pc <= pc_inc;
+        3'b000: begin  // JMP: X-- / Y-- when the decrementing jump is taken
+          if (condition == 3'b010 && x != 8'd0) x <= x - 8'd1;
+          if (condition == 3'b100 && y != 8'd0) y <= y - 8'd1;
         end
 
         3'b010: begin // IN
-          case(src_high) 
-            3'b000: begin //PINS
-              isr <= (isr << in_count) | (in_pins & in_mask);
-            end
-            3'b001: begin //X
-              isr <= (isr << in_count) | (x & in_mask);
-            end
-            3'b010: begin //Y
-              isr <= (isr << in_count) | (y & in_mask);
-            end
-            3'b011: begin //NULL (zeros)
-              isr <= (isr << in_count) | (0 & in_mask);
-            end
-            3'b100: begin //TIMER (and restart it)
-              isr <= (isr << in_count) | (tmr_val & in_mask);
-            end
-            3'b101: begin //RAND
-              isr <= (isr << in_count) | (rand_val & in_mask);
-            end
-            3'b110: begin //ISR
-              isr <= (isr << in_count) | (isr & in_mask);
-            end
-            3'b111: begin //OSR
-              isr <= (isr << in_count) | (osr & in_mask);
-            end
+          case(src_high)
+            3'b000: isr <= (isr << in_count) | (in_pins & in_mask);  // PINS
+            3'b001: isr <= (isr << in_count) | (x & in_mask);        // X
+            3'b010: isr <= (isr << in_count) | (y & in_mask);        // Y
+            3'b011: isr <= (isr << in_count);                        // NULL (zeros)
+            3'b100: isr <= (isr << in_count) | (tmr_val & in_mask);  // TIMER (and restart it)
+            3'b101: isr <= (isr << in_count) | (rand_val & in_mask); // RAND
+            3'b110: isr <= (isr << in_count) | (isr & in_mask);      // ISR
+            3'b111: isr <= (isr << in_count) | (osr & in_mask);      // OSR
           endcase
           // widen the sum so 8+8 does not wrap in 4 bits
           if ({1'b0, isr_count} + in_count >= 5'd8)
             isr_count <= 4'd8;
           else
             isr_count <= isr_count + in_count;
-          pc <= pc_inc;
         end
 
         3'b011: begin // OUT
-          case(dest) 
-              3'b000: begin //PINS(pin_out)
-                if (lc_tx) pins_out <= lc_pins_out;  // line coder
-                else       pins_out <= (pins_out & ~in_mask) | (osr & in_mask);
-              end
-              3'b001: begin //X
-                x         <= osr & in_mask;
-              end
-              3'b010: begin //Y
-                y         <= osr & in_mask;
-              end
-              3'b011: begin //NULL(discard)
-              end
-              3'b100: begin //PINDIRS(pins_oe)
-                pins_oe  <= (pins_oe & ~in_mask) | (osr & in_mask);
-              end
-              3'b101: begin //PC (computed jump; with 6 or more bits a far jump)
-                pc       <= osr[4:0] & in_mask[4:0];
-                if (in_count >= 4'd6) bank <= osr[6:5] & in_mask[6:5];
-              end
-              3'b110: begin //ISR
-                isr      <= osr & in_mask; 
-              end
-              3'b111: begin //EXEC (skip)
-              end
-            endcase
-            if (dest != 3'b101) pc <= pc_inc;
-            osr <= osr >> in_count;
-            // track OSR fill so PULL IfE works
-            osr_count <= (osr_count > in_count) ? (osr_count - in_count) : 4'd0;
+          case(dest)
+            3'b000: begin // PINS
+              if (lc_tx) pins_out <= lc_pins_out;  // line coder
+              else       pins_out <= (pins_out & ~in_mask) | (osr & in_mask);
+            end
+            3'b001: x       <= osr & in_mask;                          // X
+            3'b010: y       <= osr & in_mask;                          // Y
+            3'b100: pins_oe <= (pins_oe & ~in_mask) | (osr & in_mask);  // PINDIRS
+            3'b110: isr     <= osr & in_mask;                          // ISR
+            default: ;  // 3 NULL, 5 PC (above), 7 discard
+          endcase
+          osr <= osr >> in_count;
+          // track OSR fill so PULL IfE works
+          osr_count <= (osr_count > in_count) ? (osr_count - in_count) : 4'd0;
         end
 
-        3'b100: begin // PUSH/PULL
+        3'b100: begin // PUSH/PULL (the stalls: above)
           if (push_pull_dir) begin // PULL
-            if (flag_6 && !osr_empty) begin
-              pc <= pc_inc;
-            end else if (tx_empty) begin
-              if (!flag_5) pc <= pc_inc;
-            end else begin
-              osr       <= tx_rdata;
+            if (!(flag_6 && !osr_empty) && !tx_empty) begin
+              osr       <= pull_data;
               osr_count <= 4'd8;
-              pc        <= pc_inc;
             end
           end else begin // PUSH
-            if (flag_6 && !isr_full) begin
-              pc <= pc_inc;
-            end else if (rx_full) begin
-              if (!flag_5) pc <= pc_inc;
-            end else begin
+            if (!(flag_6 && !isr_full) && !rx_full) begin
               isr       <= 8'h00;
               isr_count <= 4'd0;
-              pc        <= pc_inc;
             end
           end
         end
 
         3'b101: begin //MOV
-          case(dest) 
-            3'b000: begin //PINS(pin_out)
-              pins_out <= mov_result;
-            end
-            3'b001: begin //X
-              x <= mov_result;
-            end
-            3'b010: begin //Y
-              y <= mov_result;
-            end
-            3'b011: begin //FRAME: the matcher starts a new frame (see above)
-            end
-            3'b100: begin //exec
-            end
-            3'b101: begin //PC (computed jump, bits 6:5 are the bank: a far jump)
-              pc   <= mov_result[4:0];
-              bank <= mov_result[6:5];
-            end
-            3'b110: begin //ISR
-              isr <= mov_result;
-            end
-            3'b111: begin //osr (full: the next OUTs shift it out, PULL IfE waits)
+          case(dest)
+            3'b000: pins_out <= mov_result;  // PINS
+            3'b001: x <= mov_result;         // X
+            3'b010: y <= mov_result;         // Y
+            3'b110: isr <= mov_result;       // ISR
+            3'b111: begin  // OSR (full: the next OUTs shift it out, PULL IfE waits)
               osr       <= mov_result;
               osr_count <= 4'd8;
             end
-            default ;
+            3'b100: begin  // ALU
+              if (alu_op != ALU_CMP) begin
+                if (alu_unary) case (alu_form)
+                  2'd0: x   <= alu_res;
+                  2'd1: y   <= alu_res;
+                  2'd2: isr <= alu_res;
+                  default: osr <= alu_res;
+                endcase
+                else if (alu_form == 2'd1) y <= alu_res;
+                else                       x <= alu_res;
+              end
+            end
+            default: ;  // 3 FRAME (the matcher), 5 PC (above)
           endcase
-          if (dest != 3'b101) pc <= pc_inc;
         end
 
         3'b110: begin // IRQ: sets or clears a flag (irq_set / irq_clr above)
-          if (!instr_reg[7]) begin
-            pc <= pc_inc;
-          end else if (is_call) begin  // CALL
-            link <= {bank, pc_inc};
-            pc   <= address;
-          end else begin               // RET
-            {bank, pc} <= link;
-          end
+          if (instr_reg[7] && is_call) link <= {bank, pc_inc};  // CALL
         end
 
         3'b111: begin  // SET
@@ -1335,16 +1538,15 @@ module pio_sm #(
             end
             default: ;  // 3 CRC, 5 LINE, 6 FIFO: handled with their units
           endcase
-          pc <= pc_inc;
         end
 
-        default: pc <= pc_inc;
+        default: ;  // WAIT: nothing but the PC
       endcase
 
       // Side-set drives pin 1 even if the instruction stalls, and wins over
       // the instruction's own write to that pin
       if (side_en)
-        pins_out[1] <= side_val;
+        pins_out[side_pin] <= side_val;
       if (!stall)
         delay_cnt <= (set_osr ? 4'd0 : {1'b0, delay}) + {1'b0, jit};
       if (exec_pending && !stall)
@@ -1355,20 +1557,310 @@ module pio_sm #(
       pins_out[lc_pin] <= lc_tx_new;
       if (lc_diff) pins_out[lc_pin + 3'd1] <= !lc_tx_new;
     end
-    if (host_exec)
+    if (host_exec && !exec_pending)
       exec_pending <= 1'b1;
-    if (host_bank)
-      bank <= host_byte[4:3];
     end
   end
 
 
 
   // List all unused inputs to prevent warnings
-  wire _unused = &{index[4:2], 1'b0};
+  wire _unused = &{1'b0};
 
 `ifdef FORMAL
   `include "pio_props.vh"
+`endif
+
+endmodule
+
+
+// Chip-wide event bus, shared by all four state machines (both blocks) and the
+// host:
+//
+// Event flags. Eight global flags ev[7:0], next to each block's four IRQ
+// flags. A state machine sets or clears one with IRQ (index bit 4 set: global
+// flag index[2:0]) and waits for one with WAIT IRQ; a matcher trip can set one
+// (AUX 0x74); the host sets, clears and reads them (EVENT, 0x81). A set wins
+// over a clear in the same cycle. Every state machine sees a flag on the same
+// clock edge, so one SET can start several state machines in the same cycle
+// (WAIT 1 IRQ with index bit 3 set leaves the flag set for the others).
+//
+// Barrier. WAIT SYNC (WAIT source 3) stalls a state machine until every state
+// machine in the host's barrier mask (SYNC, 0x82) has reached a WAIT SYNC;
+// then they all leave it on the same clock edge. An arrival is held (arrived)
+// so a state machine on a slow clock divider can't miss the release; the
+// release is held (released) until that state machine's WAIT SYNC takes it.
+// A CTRL state machine reset drops its arrival and release.
+//
+// Byte channels. Four 4-byte FIFOs between state machines, so bytes go from
+// one protocol to another without the host. ROUTE (SMCFG 0xC3) sends a state
+// machine's PUSHes into a channel instead of its RX FIFO, and/or takes its
+// PULLs from a channel instead of its TX FIFO, so the protocol programs run
+// unchanged (UART RX -> channel 0 -> SPI controller TX). If two state machines
+// push to (or pull from) one channel in the same cycle the lower-numbered one
+// goes first; the other sees the channel full (empty) for that cycle. The host
+// flushes channels and reads their state with CHAN (0x83).
+module event_bus (
+  input  wire        clk,
+  input  wire        rst_n,
+  // from each state machine k, packed at k * width
+  input  wire [31:0] sm_ev_set,    // 8 per state machine
+  input  wire [31:0] sm_ev_clr,
+  input  wire  [3:0] sm_arrive,    // issued WAIT SYNC (and wasn't released yet)
+  input  wire  [3:0] sm_take,      // WAIT SYNC took its release
+  input  wire  [3:0] sm_reset,     // CTRL state machine reset
+  input  wire  [3:0] push_req,     // a PUSH routed to a channel
+  input  wire  [7:0] push_ch,      // 2 per state machine
+  input  wire [31:0] push_data,
+  input  wire  [3:0] pull_req,     // a PULL routed from a channel
+  input  wire  [7:0] pull_ch,
+  // host
+  input  wire  [7:0] host_ev_set,
+  input  wire  [7:0] host_ev_clr,
+  input  wire  [3:0] sync_mask,
+  input  wire  [3:0] ch_flush,
+  output reg   [7:0] ev,
+  output reg   [3:0] arrived,
+  output reg   [3:0] released,
+  output wire  [3:0] ch_full_k,    // per state machine: its push channel is full (or taken)
+  output wire  [3:0] ch_empty_k,   // per state machine: its pull channel is empty (or taken)
+  output wire [31:0] ch_rdata_k,   // per state machine: its pull channel's next byte
+  output wire  [3:0] ch_full,      // per channel
+  output wire  [3:0] ch_empty
+);
+
+  // ---- Event flags ----
+  wire [7:0] set_all = sm_ev_set[7:0] | sm_ev_set[15:8] | sm_ev_set[23:16] | sm_ev_set[31:24] |
+                       host_ev_set;
+  wire [7:0] clr_all = sm_ev_clr[7:0] | sm_ev_clr[15:8] | sm_ev_clr[23:16] | sm_ev_clr[31:24] |
+                       host_ev_clr;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) ev <= 8'd0;
+    else        ev <= (ev & ~clr_all) | set_all;
+  end
+
+  // ---- Barrier ----
+  wire go = (sync_mask != 4'd0) && ((arrived | ~sync_mask) == 4'hF);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      arrived  <= 4'd0;
+      released <= 4'd0;
+    end else begin
+      arrived  <= ((go ? arrived & ~sync_mask : arrived) | (sm_arrive & ~released)) & ~sm_reset;
+      released <= ((go ? released | (arrived & sync_mask) : released) & ~sm_take) & ~sm_reset;
+    end
+  end
+
+  // ---- Byte channels ----
+  wire [3:0] fifo_full, fifo_empty;
+  wire [7:0] fifo_rdata [0:3];
+  reg  [3:0] ch_wr, ch_rd;
+  reg  [7:0] ch_wdata [0:3];
+  reg  [3:0] lost_push, lost_pull;  // a lower-numbered state machine took the channel
+  reg  [3:0] took_w, took_r;        // channel already claimed this cycle
+  integer k, c;
+  always @(*) begin
+    ch_wr = 4'd0; ch_rd = 4'd0; lost_push = 4'd0; lost_pull = 4'd0;
+    took_w = 4'd0; took_r = 4'd0;
+    for (c = 0; c < 4; c = c + 1) ch_wdata[c] = 8'd0;
+    for (k = 0; k < 4; k = k + 1) begin
+      if (push_req[k]) begin
+        if (took_w[push_ch[2*k +: 2]]) lost_push[k] = 1'b1;
+        else begin
+          took_w[push_ch[2*k +: 2]]   = 1'b1;
+          ch_wr[push_ch[2*k +: 2]]    = !fifo_full[push_ch[2*k +: 2]];
+          ch_wdata[push_ch[2*k +: 2]] = push_data[8*k +: 8];
+        end
+      end
+      if (pull_req[k]) begin
+        if (took_r[pull_ch[2*k +: 2]]) lost_pull[k] = 1'b1;
+        else begin
+          took_r[pull_ch[2*k +: 2]] = 1'b1;
+          ch_rd[pull_ch[2*k +: 2]]  = !fifo_empty[pull_ch[2*k +: 2]];
+        end
+      end
+    end
+  end
+
+  genvar gc;
+  generate
+    for (gc = 0; gc < 4; gc = gc + 1) begin : chan
+      fifo #(.DATA_WIDTH(8), .ADDR_WIDTH(2)) q (
+        .clk(clk), .rst_n(rst_n), .clr(ch_flush[gc]),
+        .wr_en(ch_wr[gc]), .rd_en(ch_rd[gc]), .data_in(ch_wdata[gc]), .data_out(fifo_rdata[gc]),
+        .full(fifo_full[gc]), .empty(fifo_empty[gc]), .drained(),
+        .rd_hold(1'b0), .rd_commit(1'b0), .rd_rewind(1'b0), .rd_flush(1'b0),
+        .wr_hold(1'b0), .wr_commit(1'b0), .wr_discard(1'b0)
+      );
+      assign ch_full_k[gc]       = fifo_full[push_ch[2*gc +: 2]] || lost_push[gc];
+      assign ch_empty_k[gc]      = fifo_empty[pull_ch[2*gc +: 2]] || lost_pull[gc];
+      assign ch_rdata_k[8*gc +: 8] = fifo_rdata[pull_ch[2*gc +: 2]];
+    end
+  endgenerate
+  assign ch_full  = fifo_full;
+  assign ch_empty = fifo_empty;
+
+endmodule
+
+
+// Instruction fetch for one PIO block: 256 words (eight banks of 32), read by
+// both state machines and written by the host.
+//
+// The ASIC (IMEM_SRAM) keeps them in one IHP dual-port SRAM macro,
+// RM_IHPSG13_2P_256x16: port A feeds state machine 0 and port B state machine
+// 1. An SRAM read is synchronous, so each state machine gives the address it
+// runs next (fetch, its PC's D input) and the macro registers that word on the
+// same edge the PC moves: the word is ready the cycle the PC points at it, no
+// bubble. A port only reads when its state machine moves to a new address;
+// otherwise it holds the word it shows and is free.
+//
+// Host writes (WRITE_IMEM) queue here (one word, for up to two banks: the
+// selected state machines' home banks) and go out on a free port: one whose
+// state machine stays on its word this cycle, and whose write can't collide
+// with the other port reading that same word. A write that finds no free port
+// for 8 cycles takes port A anyway; state machine 0 then loses its read and
+// stalls one cycle (instr_ok low). That only happens while both state machines
+// of the block run new words every cycle, at full speed, as the host writes
+// their IMEM. A state machine showing a word that is overwritten re-reads it.
+// The SPI host writes at most one word per 128 clocks, so the queue keeps up.
+//
+// Without IMEM_SRAM the same two ports are a behavioural model with the
+// macro's timing (simulation, formal, FPGA). IMEM_LATCH instead builds 128
+// words from latches, read combinationally at {bank, pc} (the previous ASIC
+// implementation, kept for comparison; bank bit 2 is ignored).
+module imem_fetch (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire  [7:0] fetch0,     // {bank, pc} each state machine runs next
+  input  wire  [7:0] fetch1,
+  input  wire  [7:0] cur0,       // {bank, pc} each state machine runs now
+  input  wire  [7:0] cur1,
+  input  wire  [7:0] wr_bank_we, // write imem[{bank, wr_addr}] for each bank set
+  input  wire  [4:0] wr_addr,
+  input  wire [15:0] wr_data,
+  output wire [15:0] instr0,     // the word at cur0
+  output wire [15:0] instr1,
+  output wire        ok0,        // instr0 is valid (else the state machine waits)
+  output wire        ok1
+);
+
+`ifdef IMEM_LATCH
+  // Latches (half the area of flip-flops, and no hold multiplexer). A word's
+  // latch is open for the clock cycle after its write strobe: the strobe goes
+  // through one more flip-flop (bank_we_q, glitch-free), and the address and
+  // data, which the SPI interface holds until the next write (128+ cycles
+  // later), are stable from before the latch opens until after it closes.
+  reg [3:0] bank_we_q;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) bank_we_q <= 4'd0;
+    else        bank_we_q <= wr_bank_we[3:0] | wr_bank_we[7:4];
+  end
+  wire [16*128-1:0] imem_flat;
+  genvar gw;
+  generate
+    for (gw = 0; gw < 128; gw = gw + 1) begin : word
+      wire       open = bank_we_q[gw / 32] && (wr_addr == gw % 32);
+      reg [15:0] q;
+      /* verilator lint_off LATCH */
+      always @(*) if (open) q = wr_data;
+      /* verilator lint_on LATCH */
+      assign imem_flat[16*gw +: 16] = q;
+    end
+  endgenerate
+  assign instr0 = imem_flat[16*cur0[6:0] +: 16];
+  assign instr1 = imem_flat[16*cur1[6:0] +: 16];
+  assign ok0    = 1'b1;
+  assign ok1    = 1'b1;
+  wire _unused_fetch = &{fetch0, fetch1, cur0[7], cur1[7], 1'b0};
+`else
+  // ---- Write queue ----
+  reg   [7:0] pend;        // banks still to write
+  reg   [4:0] pend_addr;
+  reg  [15:0] pend_data;
+  reg   [2:0] pend_wait;   // cycles the oldest write has waited for a port
+  wire  [2:0] wbank = pend[0] ? 3'd0 : pend[1] ? 3'd1 : pend[2] ? 3'd2 : pend[3] ? 3'd3 :
+                      pend[4] ? 3'd4 : pend[5] ? 3'd5 : pend[6] ? 3'd6 : 3'd7;
+  wire  [7:0] waddr = {wbank, pend_addr};
+  wire        wany  = pend != 8'd0;
+  wire        force_w = pend_wait == 3'd7;
+
+  // ---- Ports ----
+  reg   [7:0] sa0, sa1;    // the address each port's output shows
+  reg         sv0, sv1;    // ... and it is still that word
+  // a port reads when its state machine moves to a new word, and every cycle
+  // in reset (so the reset word is ready when reset ends)
+  wire        need0 = !rst_n || !(sv0 && sa0 == fetch0);
+  wire        need1 = !rst_n || !(sv1 && sa1 == fetch1);
+  wire        wA    = wany && ((!need0 && !(need1 && fetch1 == waddr)) || force_w);
+  wire        wB    = wany && !wA && !need1 && !(need0 && fetch0 == waddr);
+  // A port that writes the word it shows reads it back (write-through), so it
+  // keeps showing the right word. A forced write's port reads nothing.
+  wire        renA  = wA ? (waddr == sa0) : need0;
+  wire        renB  = wB ? (waddr == sa1) : (need1 && !(wA && fetch1 == waddr));
+  wire  [7:0] addrA = wA ? waddr : fetch0;
+  wire  [7:0] addrB = wB ? waddr : fetch1;
+
+  // Port state. No async reset: while rst_n is low both ports read the reset
+  // address every cycle, so the first word is ready when reset ends.
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      sa0 <= fetch0; sv0 <= 1'b1;
+      sa1 <= fetch1; sv1 <= 1'b1;
+    end else begin
+      if (renA && !wA)          begin sa0 <= fetch0; sv0 <= 1'b1; end
+      else if (wB && sa0 == waddr) sv0 <= 1'b0;   // overwritten through the other port
+      if (renB && !wB)          begin sa1 <= fetch1; sv1 <= 1'b1; end
+      else if (wA && sa1 == waddr) sv1 <= 1'b0;
+    end
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pend      <= 8'd0;
+      pend_wait <= 3'd0;
+    end else begin
+      pend      <= (pend & ~((wA || wB) ? (8'd1 << wbank) : 8'd0)) | wr_bank_we;
+      pend_wait <= (wany && !(wA || wB) && !force_w) ? pend_wait + 3'd1 : 3'd0;
+    end
+  end
+  always @(posedge clk) begin
+    if (wr_bank_we != 8'd0) begin
+      pend_addr <= wr_addr;
+      pend_data <= wr_data;
+    end
+  end
+
+  wire [15:0] doutA, doutB;
+`ifdef IMEM_SRAM
+  RM_IHPSG13_2P_256x16_c2_bm_bist sram (
+    .A_CLK(clk), .A_MEN(1'b1), .A_WEN(wA), .A_REN(renA), .A_ADDR(addrA), .A_DIN(pend_data),
+    .A_DLY(1'b1), .A_DOUT(doutA), .A_BM(16'hFFFF),
+    .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0), .A_BIST_WEN(1'b0),
+    .A_BIST_REN(1'b0), .A_BIST_ADDR(8'd0), .A_BIST_DIN(16'd0), .A_BIST_BM(16'd0),
+    .B_CLK(clk), .B_MEN(1'b1), .B_WEN(wB), .B_REN(renB), .B_ADDR(addrB), .B_DIN(pend_data),
+    .B_DLY(1'b1), .B_DOUT(doutB), .B_BM(16'hFFFF),
+    .B_BIST_CLK(1'b0), .B_BIST_EN(1'b0), .B_BIST_MEN(1'b0), .B_BIST_WEN(1'b0),
+    .B_BIST_REN(1'b0), .B_BIST_ADDR(8'd0), .B_BIST_DIN(16'd0), .B_BIST_BM(16'd0)
+  );
+`else
+  // Behavioural dual-port RAM with the macro's timing: a port registers the
+  // word it reads, holds it while not reading, and a write that also reads
+  // returns the new word.
+  reg [15:0] mem [0:255];
+  reg [15:0] qA, qB;
+  always @(posedge clk) begin
+    if (wA) mem[addrA] <= pend_data;
+    if (wB) mem[addrB] <= pend_data;
+    if (renA) qA <= wA ? pend_data : mem[addrA];
+    if (renB) qB <= wB ? pend_data : mem[addrB];
+  end
+  assign doutA = qA;
+  assign doutB = qB;
+`endif
+  assign instr0 = doutA;
+  assign instr1 = doutB;
+  assign ok0    = sv0 && sa0 == cur0;
+  assign ok1    = sv1 && sa1 == cur1;
 `endif
 
 endmodule
@@ -1507,19 +1999,35 @@ endmodule
 //                     mt_seen); 8-B rule s-8: value, mask, {en, -, trip, chain, pos}.
 //                     Each data byte returns {mt_seen, mt_hits} (see pio_sm)
 //   0x80  PINCFG      {pin3, pin2, pin1, pin0} pad modes, 2 bits each (see above)
+//   0x81  EVENT       {set, clear}: global event flags to set, then to clear (a set wins);
+//                     each data byte returns the flags (event_bus)
+//   0x82  SYNC        1 byte: the barrier mask (bit k: SM k takes part in WAIT SYNC);
+//                     returns {released[3:0], arrived[3:0]}
+//   0x83  CHAN        1 byte: byte channels to flush (bit c: channel c); returns
+//                     {full[3:0], empty[3:0]} of the four channels
 //   0xB0  LINECFG*    2 bytes: line coder setup bits 7:0, then 11:8
 //   0xAs  CRC*        4 bytes, MSB first: s = 0 polynomial, 1 start value, 2 check value
 //                     (setup B: s = 4-6, 2 bytes); one setup per block, no reset
 //   0x9p  BITCLK*     p = {resync enable, resync pin}, then optional {hi, lo}: the bit
 //                     clock period in quarter state machine cycles (default 40)
-//   0xC0  SMCFG*      1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
+//   0xC0  SMCFG*      1 byte: [2:0] pin base, [6,4:3] IMEM bank, [5] FIFO transactions
+//   0xC1  PINCTL*     1 byte: [2:0] side-set pin (default 1), [3] release PINDIRS while
+//                     halted, [4] input map on (else the pin base rotates the inputs)
+//   0xC2  INMAP*      3 bytes, LSB first: state machine pin i reads physical pin
+//                     map[3i+2:3i] (with PINCTL[4]; default identity)
+//   0xC3  ROUTE*      1 byte: [1:0] channel, [2] PUSH goes to it instead of the RX FIFO;
+//                     [5:4] channel, [6] PULL comes from it instead of the TX FIFO
 //   0xD0  OWNER       1 or 2 bytes: physical pin k is driven by state machine
 //                     {second[k], first[k]} (default 0: SM0); one byte clears the second
 //   0xEm  SELECT      m[k] SM k: the state machines * commands go to; a following
 //                     byte returns the IRQ flags {block 1, block 0}
 //   0xF0  EXEC*       {hi, lo}: the state machine runs this instruction once, next
-//                     (even while halted), without advancing its PC. One EXEC
-//                     register for all four: a pending EXEC runs the latest word
+//                     (even while halted), without advancing its PC. Each state
+//                     machine has its own EXEC register; one still pending refuses
+//                     a new EXEC (the word is dropped, exec_rej records it). Every
+//                     data byte returns {refused[3:0], pending[3:0]} (all four)
+//   0xF1  EXEC_STATUS each data byte returns {refused[3:0], pending[3:0]}, then
+//                     clears the refused flags
 // Status: {running, tx_full, tx_empty, rx_full, rx_empty, tx_ovf, rx_udf, 1}
 module spi_host_if (
   input  wire        clk,
@@ -1540,11 +2048,21 @@ module spi_host_if (
   output reg  [15:0] imem_wdata,
   output reg         tx_wr_en,
   output reg   [7:0] tx_wdata,   // held until the next WRITE_TX byte (the TX FIFO's latches need it)
-  output reg  [15:0] exec_word,  // EXEC: the last {hi, lo}, shared by all state machines
+  input  wire  [3:0] exec_pend,  // each state machine's EXEC register is full
   output reg         rx_rd_en,
   output reg   [3:0] sel,
   input  wire  [7:0] irq,
   output reg   [7:0] pincfg,
+  // Event bus (event_bus): EVENT 0x81, SYNC 0x82, CHAN 0x83
+  input  wire  [7:0] ev,
+  input  wire  [3:0] sync_arrived,
+  input  wire  [3:0] sync_released,
+  input  wire  [3:0] ch_full,
+  input  wire  [3:0] ch_empty,
+  output reg   [7:0] ev_set,     // one-shot
+  output reg   [7:0] ev_clr,     // one-shot
+  output reg   [3:0] sync_mask,
+  output reg   [3:0] ch_flush,   // one-shot
   output reg   [7:0] owner_lo,
   output reg   [7:0] owner_hi,
   // Host bus to the state machines (see pio_sm)
@@ -1621,12 +2139,12 @@ module spi_host_if (
 
   assign miso = cs_active & tx_shift[7];
 
-  // EXEC: one instruction register for all four state machines, written on the
-  // same edge the selected ones take the pair (host_pair), so it is the one
-  // they run. No reset: nothing reads it until an EXEC has written it.
-  always @(posedge clk) begin
-    if (host_data && cmd_op == CMD_EXEC && hi_valid) exec_word <= {hi_byte, rx_byte};
-  end
+  // EXEC handshake. Each state machine takes an EXEC pair into its own EXEC
+  // register unless one is still pending there; exec_rej records the refusals
+  // (sticky, per state machine) until the host reads them with EXEC_STATUS.
+  reg  [3:0] exec_rej;
+  wire       exec_pair = host_data && cmd_op == CMD_EXEC && cmd_arg == 4'd0 && hi_valid;
+  wire [7:0] exec_reply = {exec_rej, exec_pend};
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -1655,6 +2173,11 @@ module spi_host_if (
       tx_wdata      <= 0;
       rx_rd_en      <= 0;
       sel           <= 4'b0001;
+      exec_rej      <= 4'd0;
+      ev_set        <= 8'd0;
+      ev_clr        <= 8'd0;
+      sync_mask     <= 4'd0;
+      ch_flush      <= 4'd0;
       pincfg        <= PINCFG_RESET;
       owner_lo      <= 8'h00;
       owner_hi      <= 8'h00;
@@ -1663,7 +2186,12 @@ module spi_host_if (
       cs_q   <= {cs_q[1:0], cs_n};
       mosi_q <= {mosi_q[0], mosi};
 
+      if (exec_pair) exec_rej <= exec_rej | (sel & exec_pend);
+
       // Strobes are one-shot
+      ev_set   <= 8'd0;
+      ev_clr   <= 8'd0;
+      ch_flush <= 4'd0;
       imem_we  <= 1'b0;
       tx_wr_en <= 1'b0;
       rx_rd_en <= 1'b0;
@@ -1713,8 +2241,14 @@ module spi_host_if (
               hi_valid <= !hi_valid;
             end
             case (cmd_op)
-              CMD_PINCFG: if (didx == 5'd0) pincfg <= rx_byte;
-              CMD_OWNER: begin
+              CMD_PINCFG: if (didx == 5'd0) case (cmd_arg)
+                4'd0: pincfg    <= rx_byte;
+                4'd1: ev_set    <= rx_byte;        // EVENT: set, then clear
+                4'd2: sync_mask <= rx_byte[3:0];   // SYNC
+                4'd3: ch_flush  <= rx_byte[3:0];   // CHAN
+                default: ;
+              endcase else if (didx == 5'd1 && cmd_arg == 4'd1) ev_clr <= rx_byte;
+              CMD_OWNER: if (cmd_arg == 4'd0) begin
                 if (didx == 5'd0) begin
                   owner_lo <= rx_byte;
                   owner_hi <= 8'h00;
@@ -1751,6 +2285,15 @@ module spi_host_if (
               tx_shift <= irq;
             end else if (have_cmd && cmd_op == CMD_AUX) begin
               tx_shift <= aux_rdata;
+            end else if (have_cmd && cmd_op == CMD_PINCFG) begin
+              tx_shift <= (cmd_arg == 4'd1) ? ev :
+                          (cmd_arg == 4'd2) ? {sync_released, sync_arrived} :
+                          (cmd_arg == 4'd3) ? {ch_full, ch_empty} : 8'h00;
+            end else if (have_cmd && cmd_op == CMD_EXEC) begin
+              // {refused, pending} per state machine; EXEC_STATUS (0xF1) then
+              // clears the refusals it has reported
+              tx_shift <= exec_reply;
+              if (cmd_arg == 4'd1) exec_rej <= 4'd0;
             end else begin
               tx_shift <= 8'h00;
             end

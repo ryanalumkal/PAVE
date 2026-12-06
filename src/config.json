@@ -15,9 +15,73 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 60,
 
-  "//": "IMEM_LATCH: build the instruction memory from latches (see pio_block in project.v)",
-  "VERILOG_DEFINES": ["IMEM_LATCH"],
+  "//": "IMEM_SRAM: the instruction memory is one IHP dual-port SRAM macro per block (imem_fetch in project.v);",
+  "//": "FIFO_LATCH: the TX FIFOs store in latches. IMEM_LATCH instead builds the old latch instruction memory.",
+  "VERILOG_DEFINES": ["IMEM_SRAM", "FIFO_LATCH"],
   "LINTER_ERROR_ON_LATCH": 0,
+
+  "//": "The SRAM macros (macro/), as in tt_um_urish_sram_test: along the top edge, pins facing the logic",
+  "MACROS": {
+  "RM_IHPSG13_2P_256x16_c2_bm_bist": {
+    "instances": {
+      "blk0.imem.sram": {
+        "location": [
+          250.0,
+          560.0
+        ],
+        "orientation": "N"
+      },
+      "blk1.imem.sram": {
+        "location": [
+          1054.0,
+          560.0
+        ],
+        "orientation": "N"
+      }
+    },
+    "gds": [
+      "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist.gds"
+    ],
+    "lef": [
+      "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist.lef"
+    ],
+    "lib": {
+      "nom_*": [
+        "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist_typ_1p20V_25C.lib"
+      ],
+      "min_*": [
+        "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist_fast_1p32V_m55C.lib"
+      ],
+      "max_*": [
+        "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist_slow_1p08V_125C.lib"
+      ],
+      "*": [
+        "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist_typ_1p20V_25C.lib"
+      ]
+    },
+    "nl": [
+      "dir::./RM_IHPSG13_2P_256x16_c2_bm_bist.v"
+    ],
+    "spice": [
+      "dir::../macro/RM_IHPSG13_2P_256x16_c2_bm_bist/RM_IHPSG13_2P_256x16_c2_bm_bist.cdl"
+    ]
+  }
+},
+  "PDN_MACRO_CONNECTIONS": [
+  "blk0.imem.sram VPWR VGND VDD! VSS!",
+  "blk0.imem.sram VPWR VGND VDDARRAY! VSS!",
+  "blk1.imem.sram VPWR VGND VDD! VSS!",
+  "blk1.imem.sram VPWR VGND VDDARRAY! VSS!"
+],
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "MAGIC_MACRO_STD_CELL_SOURCE": "PDK",
+  "ERROR_ON_MAGIC_DRC": false,
+  "//": "Magic DRC of the SRAM macro internals takes hours and can't fail the build (above); the",
+  "//": "Tiny Tapeout precheck runs its own DRC on the final GDS.",
+  "RUN_MAGIC_DRC": false,
+  "MAGIC_EXT_ABSTRACT_CELLS": [
+  "RM_IHPSG13_.*"
+],
 
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",

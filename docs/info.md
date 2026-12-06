@@ -15,26 +15,31 @@ Ready-made programs for UART, SPI (controller and target), I2C (controller and t
 and device) and CAN are described below. The state machines can run up to four protocols at once, or pair up
 on one, such as a receiver and a transmitter on the same bus (see Four state machines in two blocks).
 
-The state machines come in two blocks of two, like RP2040's two PIO blocks. Each block has a 128-word × 16-bit
-instruction memory in four banks of 32 words, built from latches. A state machine starts in its home bank and
-can far jump into the others in its block, so one program can be up to 128 words, and the two blocks can hold
-two such programs (USB and CAN, for example) at once. The programs survive `rst_n`. Each state machine has:
+The state machines come in two blocks of two, like RP2040's two PIO blocks. Each block has a 256-word × 16-bit
+instruction memory in eight banks of 32 words: one IHP dual-port SRAM macro (`RM_IHPSG13_2P_256x16`), one port
+per state machine (see Instruction memory). A state machine starts in its home bank and can far jump into the
+others in its block, so one program can be up to 256 words, and the two blocks can hold two such programs (USB
+and CAN, for example) at once. The programs survive `rst_n`. Each state machine has:
 
 - 8-bit `X` and `Y` scratch registers.
 - An 8-bit input shift register (ISR) and output shift register (OSR).
 - A 16-entry TX FIFO (host → state machine, read with `PULL`) and a 16-entry RX FIFO (state machine → host, written with `PUSH`).
+- A small ALU with zero and carry flags (see ALU and SKIP).
+
+All four share an event bus: eight global event flags, a barrier, and four byte channels that carry bytes from
+one state machine to another without the host (see Event bus).
 
 Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]` arguments.
 
 | Opcode | Instruction | Summary |
 |--------|-------------|---------|
 | `000`  | `JMP`       | Jump (within the bank) always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y`, `PIN0` (pin 0 high), `PIN1` (pin 1 high). While the line coder receives, `PIN0`/`PIN1` see what `IN PINS` sees |
-| `001`  | `WAIT`      | Source `00` (GPIO): stall until pin `index` matches the polarity. Source `01` (BIT): wait for the bit clock, see Bit clock. Source `10` (IRQ): stall until IRQ flag `index[1:0]` matches the polarity |
+| `001`  | `WAIT`      | Source `00` (GPIO): stall until pin `index` matches the polarity. Source `01` (BIT): wait for the bit clock, see Bit clock. Source `10` (IRQ): stall until IRQ flag `index[1:0]`, or global event flag `index[2:0]` with `index[4]` set, matches the polarity (`index[3]`: `WAIT 1` leaves it set). Source `11` (SYNC): the barrier, see Event bus |
 | `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / `TIMER` / `RAND` / ISR / OSR into the ISR |
 | `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR. `OUT PC` with 6 or more bits is a far jump |
 | `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags) |
-| `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump. `MOV FRAME` starts a new frame for the matcher |
-| `110`  | `IRQ`       | Set IRQ flag `index[1:0]`, or clear it when bit 6 is set. With bit 7 set: `CALL` / `RET` |
+| `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump. `MOV FRAME` starts a new frame for the matcher. Destination 4 is the ALU (`ADD` `SUB` `AND` `OR` `XOR` `CMP` `INC` `DEC`) |
+| `110`  | `IRQ`       | Set IRQ flag `index[1:0]` (global event flag `index[2:0]` with `index[4]` set), or clear it when bit 6 is set. With bit 7 set: `CALL` / `RET` / `SKIP` |
 | `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS, control the CRC unit (`SET CRC`), the line coder (`SET LINE`) or the FIFOs (`SET FIFO`), or load OSR with an 8-bit constant |
 
 See Program flow, constants and status for the instructions that go
@@ -46,9 +51,10 @@ Bits `[12:8]` of every instruction are `{side_en, side_val, delay[2:0]}`:
 
 - `delay` (0–7) adds that many idle cycles after the instruction completes. A stalled instruction (a `WAIT` that
   isn't satisfied, or a blocking `PUSH`/`PULL` on a full or empty FIFO) only starts its delay once it completes.
-- When `side_en` is set, `side_val` drives pin 1 (`uo_out[1]`) on the same cycle as the instruction. That's
-  typically SCL or SCK. Side-set still applies while the instruction is stalled, and it wins over the
-  instruction's own write to pin 1.
+- When `side_en` is set, `side_val` drives the side-set pin on the same cycle as the instruction. That's pin 1
+  (`uo_out[1]`) after reset, typically SCL or SCK; PINCTL (`cmd_pinctl(side_pin=n)`) moves it to any state
+  machine pin. Side-set still applies while the instruction is stalled, and it wins over the instruction's own
+  write to that pin.
 
 This is how the protocol programs keep their bit timing in so few words. For example,
 `OUT PINS, 1 side 0 [4]` puts a data bit out with the clock low and holds it for 5 cycles.
@@ -59,12 +65,12 @@ These additions let one program make decisions fast enough for a protocol like U
 a few microseconds. They have no RP2040 equivalent unless noted.
 
 - **Far jumps.** `JMP` addresses are 5 bits, so they stay in the current bank. `MOV PC, src` jumps to
-  `{bank, pc} = src[6:0]`, and `OUT PC, n` with `n` ≥ 6 does the same from the OSR, so a program can use all
-  four banks. `MOV PC, ::X` after `SET X, v` reaches word 0, 8, 16 or 24 of any bank without touching OSR
+  `{bank, pc} = src[7:0]`, and `OUT PC, n` with `n` ≥ 6 does the same from the OSR, so a program can use all
+  eight banks. `MOV PC, ::X` after `SET X, v` reaches word 0, 8, 16 or 24 of any bank without touching OSR
   (`pioemu.Asm.far()` does this). `MOV PC, NULL` goes to word 0 of bank 0.
 - **Subroutines.** `CALL addr` (`IRQ` with bit 7 set, bit 6 clear) saves the address of the next instruction,
-  bank included, and jumps to `addr` in the current bank. `RET` (bits 7 and 6 set) jumps back. There is one
-  link register, so subroutines can't call others.
+  bank included, and jumps to `addr` in the current bank. `RET` (bits 7 and 6 set, bit 5 clear) jumps back.
+  There is one link register, so subroutines can't call others.
 - **8-bit constants.** `SET OSR, imm8` (SET destination 7) loads OSR with all 8 bits: the delay field holds the
   top 3, so it has no delay. `MOV OSR, src` also leaves OSR full, so the next `PULL IfE` doesn't refill it.
 - **Status bits.** `MOV dst, ?src` (MOV op `11`) writes 0 or 1. Sources: 0-3 the IRQ flags, 4 TX FIFO empty, 5 RX
@@ -84,9 +90,49 @@ a few microseconds. They have no RP2040 equivalent unless noted.
   room, so the host can't overwrite them, and STATUS shows `TX_EMPTY` only once nothing is unread or held.
 - **EXEC.** The host's EXEC command runs one instruction on a state machine, next, even while it is halted,
   without advancing its PC. The host uses it to set registers and IRQ flags, or to start a program at any
-  address. RP2040 has the same feature (`SMx_INSTR`). All four state machines share one EXEC register, which
-  holds the last instruction sent: an EXEC still waiting to run (behind a delay or a stall) runs the newest one,
-  even if that was sent to another state machine. Wait for one to finish before sending the next.
+  address. RP2040 has the same feature (`SMx_INSTR`). Each state machine has its own EXEC register with a valid
+  bit, set until the instruction completes (an EXEC'd `WAIT` keeps it until it releases). An EXEC that arrives
+  while one is still pending is refused, not overwritten, and recorded. Every EXEC data byte returns
+  `{refused[3:0], pending[3:0]}` for all four state machines, so `cmd_exec(instr, check=True)` (one more byte)
+  reads back whether it was taken. EXEC_STATUS (`0xF1`, `cmd_exec_status()`) reads the same and clears the
+  refused flags.
+
+### ALU and SKIP
+
+`MOV` destination 4 is an 8-bit ALU (`pioemu.add()`, `sub()`, ... build it). Bits `[4:2]` are the operation,
+`[1:0]` the operands:
+
+| `[4:2]` | Operation | | `[1:0]` | Binary operands | `INC` / `DEC` |
+|---|---|---|---|---|---|
+| 0 | `ADD` d = d + s | | 0 | X = X op Y | X |
+| 1 | `SUB` d = d - s | | 1 | Y = Y op X | Y |
+| 2 | `AND` | | 2 | X = X op ISR | ISR |
+| 3 | `OR` | | 3 | X = X op OSR | OSR |
+| 4 | `XOR` | | | | |
+| 5 | `CMP`: `SUB` that only sets the flags | | | | |
+| 6 | `INC` d = d + 1 | | | | |
+| 7 | `DEC` d = d - 1 | | | | |
+
+Every ALU operation sets two flags: Z (the result is 0) and C (`ADD`/`INC`: carry out; `SUB`/`CMP`/`DEC`: no
+borrow, that is d ≥ s; logic operations: 0). A CTRL state machine reset clears them. `INC`/`DEC` of ISR or OSR
+leave the shift counts alone. `SKIP cond` (`IRQ` with bits 7:5 = `111`, `pioemu.skip()`) skips the next
+instruction if `cond[2:0]` holds: 0 Z (equal), 1 !Z, 2 C (≥), 3 !C (<), 4 C and !Z (>), 5 !C or Z (≤), 6 always,
+7 never. So `CMP X, Y` / `SKIP GE` / `JMP less` is an unsigned compare-and-branch in three words:
+
+```
+set y, 12
+loop:
+inc x
+cmp x, y         ; X - Y
+skip eq          ; Z: done
+jmp loop
+```
+
+The instructions fit the existing 16-bit encoding (MOV destination 4 and RET's unused bits were free), so every
+program written before still runs. A 16-bit data path was considered and left out. It would widen X, Y, ISR,
+OSR, the shifters and both FIFOs: about 19,000 µm² more per state machine (76,000 for the chip), 15,600 of it
+the FIFOs alone, for little a protocol program needs. 16-bit counts can be kept in two 8-bit registers
+(`INC X`, `SKIP NZ`, `INC Y`).
 
 ### Bit clock
 
@@ -126,7 +172,12 @@ a program uses the CRC unit. To run two protocols that need different CRCs at th
 blocks:
 
 - **Feeding.** While enabled, every bit an `OUT PINS` shifts out goes into the CRC, LSB first (wire order). So
-  does every bit an `IN PINS` shifts in, in arrival order.
+  does every bit an `IN PINS` shifts in, in arrival order. The datapath is serial, one bit per clock, which
+  saves about 8,500 µm² per state machine over an 8-bit-wide one: the first bit of a feed goes in at once, so
+  1-bit `OUT`/`IN PINS` (what the protocol programs use) see no difference. The rest of a wider feed goes in
+  over the following clocks; an instruction that uses the CRC meanwhile (another feed, `SET CRC`, `MOV` from
+  `CRC` or `CRC_OK`) waits for it, one cycle per bit still queued. An 8-bit `OUT PINS` followed at once by
+  `MOV X, CRC` takes 7 cycles more than it would with a parallel datapath (the `CRC_PARALLEL` build option).
 - **`SET CRC, v`** (SET destination 3):
 
   | Bit | Effect |
@@ -246,6 +297,8 @@ A hit sets the rule's hit flag until the next frame. What a trip does is set wit
 
 - Set an IRQ flag. Another state machine can `WAIT 1 IRQ` on it and drive a pin, to reset the device under
   test or open a bus switch. The host sees the flag with SELECT.
+- Or set a global event flag (`cmd_matcher(event=f)`), which a state machine in either block can wait on:
+  a match in one protocol starts a fault program on another.
 - Halt the state machine, so the bytes up to the match stay in the RX FIFO for the host to inspect.
 
 Tripped rules stay flagged until the next `cmd_matcher()`, and `cmd_match_read()` returns them with the hit
@@ -254,12 +307,12 @@ flags. For example, "a write to register `0x10` of the EEPROM at `0x50`" on an I
 
 ### Four state machines in two blocks
 
-SM0-SM3 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder and CRC unit, and
-the host sets each one up separately with SELECT. SM0 and SM1 form block 0, SM2 and SM3 block 1. The two state
-machines of a block share its instruction memory, four IRQ flags and CRC setups; all four share the pins and
-the EXEC register.
+SM0-SM3 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder, CRC unit and
+EXEC register, and the host sets each one up separately with SELECT. SM0 and SM1 form block 0, SM2 and SM3
+block 1. The two state machines of a block share its instruction memory, four IRQ flags and CRC setups; all
+four share the pins and the event bus.
 
-- **Programs.** Each block's instruction memory holds 128 words in four banks. The first state machine of a
+- **Programs.** Each block's instruction memory holds 256 words in eight banks. The first state machine of a
   block starts in bank 0 and the second in bank 1 by default (their home banks, set with SMCFG). A program of up
   to 32 words stays in its bank; a longer one far jumps between banks of its block. SMCFG can point both state
   machines of a block at the same bank, so two copies of one protocol need the program loaded only once. Bank
@@ -274,7 +327,8 @@ the EXEC register.
   `WAIT 1 IRQ n` waits for flag `n` and clears it as it continues, so each `IRQ SET` releases one waiter.
   `WAIT 0 IRQ n` waits until the flag is clear, so a state machine can raise a flag and then wait until the
   other has taken it. A set wins over a clear in the same cycle. Unlike RP2040, the IRQ instruction's wait bit is
-  ignored: follow `IRQ SET n` with `WAIT 0 IRQ n` instead.
+  ignored: follow `IRQ SET n` with `WAIT 0 IRQ n` instead. `WAIT 1 IRQ n` with index bit 3 set (`keep`) leaves
+  the flag set.
 
 For example, four UARTs on pins 0, 2, 4 and 6, one copy of the program per block:
 
@@ -291,6 +345,66 @@ send(P.cmd_ctrl(P.CTRL_RUN))                     # all four start on the same cl
 ```
 
 The status outputs on `uio[6:4]` are SM0's.
+
+### Instruction memory
+
+Each block's 256 words are one IHP SG13G2 dual-port SRAM macro, `RM_IHPSG13_2P_256x16_c2_bm_bist`
+(420 × 137 µm). It replaced 128 words of latches: twice the words in about half the area (63,000 µm² per block
+with its fetch logic, against 117,000 µm² for the latches and their two 128:1 read multiplexers). It is faster
+too: the worst path still starts at the instruction memory, but after place and route the slack at 50 MHz went
+from +3.5 to +4.5 ns at the typical corner (and from -6.4 to -3.0 ns at the slow, 125 °C corner).
+
+An SRAM reads synchronously, so each state machine presents the address it runs next (its PC's next value) and
+the macro registers that word on the same edge the PC moves. The word is ready in the cycle the PC points at
+it: no fetch bubble, and programs run exactly as fast as before. Port A feeds the first state machine of the
+block and port B the second. A port reads only when its state machine moves to a new word, so a state machine
+that is waiting, delaying or halted leaves its port free.
+
+WRITE_IMEM (allowed while running) goes through the fetch unit: the word waits for a free port, one whose state
+machine stays on its word that cycle, avoiding a same-address collision with the other port. Only when both state
+machines of the block run new words every cycle for 8 cycles does a write take port A anyway; the first state
+machine then loses one cycle. A state machine sitting on a word that is rewritten runs the new word next. The
+SPI host writes at most one word every 128 clocks, so writes never queue behind each other.
+
+Reset must last at least one clock edge, so the macro can fetch each state machine's first word (Tiny Tapeout
+holds reset for many cycles).
+
+### Event bus
+
+The event bus links all four state machines, in both blocks, and the host. Every state machine sees it on the
+same clock edge.
+
+**Event flags.** Eight global flags, next to each block's four IRQ flags. `IRQ SET`/`CLEAR` with index bit 4
+set (`pioemu.event(f)`) sets or clears global flag `index[2:0]`; `WAIT 1`/`0 IRQ` with index bit 4 set
+(`pioemu.wait_event()`) waits for one. The host sets, clears and reads them with EVENT (`0x81`,
+`cmd_event()`), and a matcher trip can set one. Uses:
+
+- Start several engines on the same cycle: each waits with `WAIT 1 EV f keep` (index bit 3: the flag stays
+  set, so it releases every waiter), and the host or a state machine sets `f`.
+- Pass events between protocols: a CAN receiver sets a flag when it sees an error frame, and a UART on the
+  other block reports it.
+- Trigger fault injection from a match in another block (see the matcher).
+
+**Barrier.** `WAIT SYNC` (WAIT source 3, `pioemu.wait_sync()`) stalls until every state machine in the barrier
+mask (SYNC, `0x82`, `cmd_sync(mask)`) has reached a `WAIT SYNC`; then they all continue on the same clock
+edge, however late each arrived. An arrival and a release are held until used, so a state machine on a slow
+clock divider can't miss either. SYNC returns `{released[3:0], arrived[3:0]}`, so the host can see who is
+still missing. A barrier mask of 0 turns the barrier off (a `WAIT SYNC` then waits forever).
+
+**Byte channels.** Four 4-byte FIFOs between state machines. ROUTE (`0xC3`, `cmd_route()`) sends a state
+machine's `PUSH`es into a channel instead of its RX FIFO, and/or takes its `PULL`s from a channel instead of its
+TX FIFO. The program sees the channel as its FIFO, full and empty, blocking and status bits included, so the
+protocol programs bridge to each other unchanged. A UART receiver on SM0 pushing to channel 0, and a UART
+transmitter on SM2 pulling from it, repeat every byte without the host:
+
+```python
+send(P.cmd_select(P.SM0)); send(P.cmd_route(push_ch=0))   # UART_RX loaded on SM0
+send(P.cmd_select(P.SM2)); send(P.cmd_route(pull_ch=0))   # UART_TX loaded on SM2
+```
+
+If two state machines push to (or pull from) one channel in the same cycle, the lower-numbered one goes first
+and the other sees the channel full (empty) for that cycle. CHAN (`0x83`, `cmd_chan()`) flushes channels and
+returns `{full[3:0], empty[3:0]}`. The host's STATUS still shows the state machine's own FIFOs.
 
 ### Pins
 
@@ -328,6 +442,17 @@ as before. Only `rst_n` resets PINCFG.
   1-Wire with a strong pull-up, or SWDIO.
 - `uo_out[0-3]` still show the values written to pins 0-3, whatever the pad mode.
 - PINDIRS bits 7:4 have no effect.
+
+PINCTL (`0xC1`, `cmd_pinctl()`) sets three more things per state machine:
+
+- **Side-set pin** (`[2:0]`, default 1): any state machine pin.
+- **Release while halted** (`[3]`): while the state machine is halted (CTRL, or the matcher), its PINDIRS read
+  as 0, so every pad it drives lets go of the line; they drive again when it runs. A halted I2C or SWD engine
+  then can't hold the bus.
+- **Input map** (`[4]`): inputs come through INMAP (`0xC2`, `cmd_inmap()`) instead of the pin base rotation.
+  State machine pin `i` reads physical pin `map[i]`, any of the eight, so a program's inputs can sit anywhere
+  (and two state machine pins can read the same physical pin). `JMP PIN0`/`PIN1`, `WAIT`, `IN PINS` and the
+  bit clock all see the mapped pins. Outputs still use the pin base and OWNER.
 
 All output pins reset high (`0xFF`), on `rst_n` and on a CTRL state machine reset. High is the idle level of UART
 TX, SPI `CS_N`, I2C SCL and a released SDA, so nothing looks active before a program runs. Because pin 0 is
@@ -367,27 +492,35 @@ shifts in, `MISO` returns the status byte.
 | `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32) in the bank of each selected state machine. Allowed while running |
 | `0x5a` | WRITE_IMEM | `{hi, lo}` per word | The same, starting at address `16 + a` |
 | `0x60` | CLKDIV | `{hi, lo}` | The state machine executes one instruction every `{hi, lo} + 1` clocks (default 0: every clock). Takes effect at once, even while running. Only `rst_n` resets it |
-| `0x7s` | AUX | see effect | Timer, random source and matcher (see Timer, random source and matcher). `s = 0`: seed, `{hi, lo}`. `1`: RAND mask, 1 byte (default `0xFF`). `2`: jitter mask, 1 byte, bits 2:0 (default 0, off). `3`: timer prescaler, 1 byte, bits 2:0. `4`: matcher setup, 1 byte `{halt, IRQ on, IRQ flag[1:0]}`; also clears the tripped-rule flags. `5`: nothing (readback only). `8`-`B`: rule `s - 8`, 3 bytes: value, mask, `{enable, -, trip, chain, pos[3:0]}`. Every data byte returns `{tripped rules[3:0], hit rules[3:0]}` |
+| `0x7s` | AUX | see effect | Timer, random source and matcher (see Timer, random source and matcher). `s = 0`: seed, `{hi, lo}`. `1`: RAND mask, 1 byte (default `0xFF`). `2`: jitter mask, 1 byte, bits 2:0 (default 0, off). `3`: timer prescaler, 1 byte, bits 2:0. `4`: matcher setup, 1 byte `{flag[2], global, halt, IRQ on, flag[1:0]}` (with `global`: event flag `flag[2:0]`, else block IRQ flag `flag[1:0]`); also clears the tripped-rule flags. `5`: nothing (readback only). `8`-`B`: rule `s - 8`, 3 bytes: value, mask, `{enable, -, trip, chain, pos[3:0]}`. Every data byte returns `{tripped rules[3:0], hit rules[3:0]}` |
 | `0x20` | WRITE_TX | data bytes | Pushes each byte into the TX FIFO. A byte sent while the FIFO is full is dropped and sets `TX_OVF` |
 | `0x30` | READ_RX | one dummy byte per byte read | Pops one byte from the RX FIFO per byte clocked out. Reads while empty return `0x00` and set `RX_UDF` |
 | `0xAs` | CRC | 4 bytes, MSB first | CRC setup, MSB-aligned to bit 31: `s = 0` polynomial, `1` start value, `2` check value. `s = 4`-`6`: the same for setup B (its top 16 bits). One set per block, with no reset: write it before use |
 | `0x9p` | BITCLK | none, or `{hi, lo}` | `p = {resync, pin[2:0]}`: re-align the bit clock on transitions of state machine pin `pin` while `resync` is set. `{hi, lo}`: bit clock period in quarter state machine cycles (default 40: 10 cycles per bit) |
 | `0xB0` | LINECFG | 2 bytes, `[7:0]` then `[11:8]` | Line coder setup (see Line coder). Default 0 |
 | `0x80` | PINCFG | 1 byte | Pad modes of pins 0-3, 2 bits each (see Pins). Default `0x02` |
-| `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins, all four IRQ flags; not the program). `c[3]`: flush both FIFOs |
-| `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `[4:3]` home IMEM bank, `[5]` FIFO transactions (see Four state machines in two blocks). Default: base 0, the first state machine of each block bank 0, the second bank 1, no transactions |
+| `0x81` | EVENT | `{set, clear}` | Global event flags to set, then to clear (a set wins). Each data byte returns the flags (see Event bus) |
+| `0x82` | SYNC | 1 byte | Barrier mask, bit `k` = SM `k` (default 0, off). Returns `{released[3:0], arrived[3:0]}` |
+| `0x83` | CHAN | 1 byte | Byte channels to flush. Returns `{full[3:0], empty[3:0]}` |
+| `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins, flags, its barrier state, all four IRQ flags of its block; not the program). `c[3]`: flush both FIFOs |
+| `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `{[6], [4:3]}` home IMEM bank (0-7), `[5]` FIFO transactions (see Four state machines in two blocks). Default: base 0, the first state machine of each block bank 0, the second bank 1, no transactions |
+| `0xC1` | PINCTL | 1 byte | `[2:0]` side-set pin (default 1), `[3]` release PINDIRS while halted, `[4]` input map on (see Pins) |
+| `0xC2` | INMAP | 3 bytes, LSB first | State machine pin `i` reads physical pin `map[3i+2:3i]` (with PINCTL `[4]`). Default: pin `i` reads pin `i` |
+| `0xC3` | ROUTE | 1 byte | `[2]`: `PUSH` goes to channel `[1:0]`; `[6]`: `PULL` comes from channel `[5:4]` (see Event bus). Default 0: the FIFOs |
 | `0xD0` | OWNER | 1 or 2 bytes | Physical pin `k` is driven by state machine `{second[k], first[k]}` (one byte: the second is 0, so bit `k` picks SM1 over SM0). Default 0 (SM0 drives every pin) |
 | `0xEm` | SELECT | none, or 1 to read | `m[k]`: SM `k`. The state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the IRQ flags, block 0 in `[3:0]` and block 1 in `[7:4]` |
-| `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps) |
+| `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps). One with an EXEC still pending refuses it. Each data byte returns `{refused[3:0], pending[3:0]}` |
+| `0xF1` | EXEC_STATUS | 1 to read | Returns `{refused[3:0], pending[3:0]}`, then clears the refused flags |
 
-SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, AUX, BITCLK, CRC, LINECFG, SMCFG and EXEC; each state machine
-has its own copy of everything these set, except the CRC setups (one per block) and the EXEC instruction (one for
-all four). With both selected, writes go to both, which starts them on the same
+SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, AUX, BITCLK, CRC, LINECFG, SMCFG, PINCTL, INMAP,
+ROUTE and EXEC; each state machine has its own copy of everything these set, except the CRC setups (one per
+block). With both selected, writes go to both, which starts them on the same
 clock (`0xE3`, then `0x41`). STATUS and READ_RX read the lowest-numbered selected state machine.
-PINCFG and OWNER are shared. After reset SM0 is selected, so a host that never sends SELECT
+PINCFG, OWNER, EVENT, SYNC and CHAN are shared. After reset SM0 is selected, so a host that never sends SELECT
 drives SM0 alone.
 
-Every command code is now in use; bytes after a command that doesn't take them are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
+Every command code is in use; the low nibble of PINCFG, SMCFG and EXEC picks among related commands, and
+bytes after a command that doesn't take them are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
 also halts. Common CTRL bytes: `0x41` run, `0x40` halt, `0x42` single-step, `0x4C` halt + reset + flush.
 
 Status byte, MSB first: `{RUNNING, TX_FULL, TX_EMPTY, RX_FULL, RX_EMPTY, TX_OVF, RX_UDF, 1}`, for the state
@@ -493,7 +626,7 @@ with no program change.
 Classical CAN (2.0A, 11-bit identifiers) was added after the RTL was finished, as programs only:
 [`host/canpio.py`](../host/canpio.py). Nothing in the chip is specific to CAN. The line coder stuffs a bit of the
 opposite value after 5 equal bits, the CRC unit checks CRC15, and the bit clock re-aligns on the bus edges. The
-two state machines split the work (122 of the 128 words):
+two state machines split the work (122 of a block's 256 words):
 
 - **SM0** sends the frame the host queued, reading every bit back from the bus. If it reads dominant while sending
   recessive, it has lost arbitration: it stops driving, rewinds the TX FIFO, and sends the frame again once the
@@ -572,10 +705,11 @@ cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
 make protocols   # the protocol programs, low-speed USB, CAN, UART formats, JTAG, SWD, PS/2 and Ethernet:
                  # against software peers, and chip to chip
-make IMEM_LATCH=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
-                 # the same with the latch instruction memory the chip is built with
+make IMEM_SRAM=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements
+                 # the same with IHP's model of the SRAM macro the chip is built with
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
 ../formal/run_formal.sh
+../tools/harden_local.sh --gl   # the GDS flow (LibreLane, in Docker), then the gate-level tests
 ```
 
 - `test/pio_model.py` is a Python reference model of the state machine. It is checked against the RTL every

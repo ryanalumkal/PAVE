@@ -18,30 +18,41 @@ IN_SRCS = ["PINS", "X", "Y", "NULL", "TIMER", "RAND", "ISR", "OSR"]
 OUT_DESTS = ["PINS", "X", "Y", "NULL", "PINDIRS", "PC", "ISR", "EXEC"]
 SET_DESTS = ["PINS", "X", "Y", "CRC", "PINDIRS", "LINE", "FIFO", "OSR"]
 MOV_SRCS = ["PINS", "X", "Y", "NULL", "CRC_OK", "CRC", "ISR", "OSR"]
-MOV_DESTS = ["PINS", "X", "Y", "FRAME", "EXEC", "PC", "ISR", "OSR"]
+MOV_DESTS = ["PINS", "X", "Y", "FRAME", "ALU", "PC", "ISR", "OSR"]
 MOV_OPS = ["", "~", "::", "?"]  # ? = status bit (STATUS_SRCS)
 STATUS_SRCS = ["IRQ0", "IRQ1", "IRQ2", "IRQ3", "TXEMPTY", "RXFULL", "OSREMPTY", "ISR==OSR"]
+# ALU (MOV destination 4): [4:2] operation, [1:0] operands
+ALU_OPS = ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "INC", "DEC"]
+ALU_FORMS = ["X,Y", "Y,X", "X,ISR", "X,OSR"]   # binary: d = d op s
+ALU_TARGETS = ["X", "Y", "ISR", "OSR"]         # INC / DEC
+SKIP_CONDS = ["Z", "!Z", "C", "!C", "GT", "LE", "ALWAYS", "NEVER"]
 
 FIFO_DEPTH = 16
 
 DEVIATIONS = [
     "JMP X--/Y-- does not decrement when the register is already 0 (RP2040 wraps to all-ones)",
     "JMP conditions 6/7 are PIN0/PIN1 (jump if pin 0/1 is high); RP2040 has PIN (configurable pin) and !OSRE"
-    "WAIT sources: 0 GPIO pin[index[2:0]], 1 BIT (the bit clock; RP2040 has none), 2 IRQ flag index[1:0], 3 acts as GPIO",
-    "Side-set is fixed at one optional pin (pin 1 = uo_out[1]); delay is 0-7 cycles",
+    "WAIT sources: 0 GPIO pin[index[2:0]], 1 BIT (the bit clock; RP2040 has none), 2 IRQ flag "
+    "(index[4]: global event flag index[2:0], else block flag index[1:0]; index[3]: WAIT 1 keeps it), "
+    "3 SYNC (the chip-wide barrier)",
+    "Side-set is one optional pin (PINCTL picks it; pin 1 after reset); delay is 0-7 cycles",
+    "MOV destination 4 is the ALU (ADD SUB AND OR XOR CMP INC DEC on X / Y / ISR / OSR, flags Z and C); "
+    "IRQ encoding with bits 7:5 = 111 is SKIP cond (skip the next instruction on a flag condition)",
+    "The CRC datapath is serial: the first bit of an OUT / IN PINS feed goes in at once, the rest one "
+    "per clock after it; an instruction using the CRC holds while bits are still queued",
     "ISR/OSR are 8-bit (RP2040 uses 32-bit)",
     "MOV sources 4/5 are CRC_OK and the CRC's top byte (RP2040: reserved / STATUS)",
     "SET destination 3 controls the CRC unit (RP2040: reserved)",
     "SET destination 5 controls the line coder (NRZI / bit stuffing; RP2040: reserved)",
-    "MOV EXEC destination is a no-op (still advances PC)",
     "MOV op 3 reads a status bit (IRQ flags, FIFO and OSR state, ISR == OSR); RP2040 has MOV STATUS",
     "SET destination 6 controls FIFO transactions; destination 7 loads OSR with an 8-bit immediate "
     "(the delay field holds its top 3 bits)",
-    "MOV PC and OUT PC with 6+ bits set the IMEM bank too (far jumps across the 128 words)",
+    "MOV PC and OUT PC with 6+ bits set the IMEM bank too (far jumps across the 256 words)",
     "JMP PIN0/PIN1 read the line coder's decoded view while it receives",
-    "IRQ sets or clears one of 4 flags shared by the two state machines; its Wait bit is ignored "
-    "(use WAIT 0 IRQ); a CTRL state machine reset clears all flags",
-    "IRQ encodings with bit 7 set are CALL address / RET (one-level link register)",
+    "IRQ sets or clears one of 4 flags shared by the two state machines (index[4]: one of 8 global "
+    "event flags shared by all four); its Wait bit is ignored (use WAIT 0 IRQ); a CTRL state machine "
+    "reset clears the block's flags",
+    "IRQ encodings with bit 7 set are CALL address / RET / SKIP (one-level link register)",
     "SET PINS zero-extends the 5-bit immediate, so uo_out[7:5] are cleared (RP2040 leaves them alone)",
     "Pins 0-3 can also use pads uio[7:4], each in a PINCFG mode (off / push-pull / open drain / input); "
     "PINDIRS[7:4] have no effect",
@@ -77,7 +88,7 @@ SYNC_RESET = (0x00, 0xF)  # (ui_in, pads) held in the synchronizer during reset
 PAD_OFF, PAD_PP, PAD_OD, PAD_IN = range(4)
 PINCFG_RESET = PAD_OD  # pin 0 open drain, pins 1-3 off
 
-WAIT_GPIO, WAIT_BIT, WAIT_IRQ = 0, 1, 2  # WAIT sources
+WAIT_GPIO, WAIT_BIT, WAIT_IRQ, WAIT_SYNC = 0, 1, 2, 3  # WAIT sources
 
 
 class ModelError(Exception):
@@ -144,7 +155,11 @@ def disasm(instr):
         if sel & 3 == WAIT_BIT:
             return f"WAIT {(instr >> 7) & 1} BIT{suffix}"
         if sel & 3 == WAIT_IRQ:
-            return f"WAIT {(instr >> 7) & 1} IRQ {low & 3}{suffix}"
+            name = f"EV {low & 7}" if low & 16 else f"IRQ {low & 3}"
+            keep = " keep" if low & 8 else ""
+            return f"WAIT {(instr >> 7) & 1} {name}{keep}{suffix}"
+        if sel & 3 == WAIT_SYNC:
+            return f"WAIT SYNC{suffix}"
         return f"WAIT {(instr >> 7) & 1} GPIO {low}{suffix}"
     if op == OP_IN:
         return f"IN {IN_SRCS[sel]}, {low}{suffix}"
@@ -164,6 +179,11 @@ def disasm(instr):
     if op == OP_MOV:
         mov_op = (instr >> 3) & 3
         mov_src = instr & 7
+        if sel == 4:
+            aop, form = (instr >> 2) & 7, instr & 3
+            if aop >= 6:
+                return f"{ALU_OPS[aop]} {ALU_TARGETS[form]}{suffix}"
+            return f"{ALU_OPS[aop]} {ALU_FORMS[form]}{suffix}"
         if mov_op == 3:
             return f"MOV {MOV_DESTS[sel]}, ?{STATUS_SRCS[mov_src]}{suffix}"
         return f"MOV {MOV_DESTS[sel]}, {MOV_OPS[mov_op]}{MOV_SRCS[mov_src]}{suffix}"
@@ -174,8 +194,11 @@ def disasm(instr):
         return f"SET {SET_DESTS[sel]}, {low}{suffix}"
     if op == OP_IRQ:
         if (instr >> 7) & 1:
-            return f"RET{suffix}" if (instr >> 6) & 1 else f"CALL {low}{suffix}"
-        return f"IRQ {'CLEAR' if (instr >> 6) & 1 else 'SET'} {low & 3}{suffix}"
+            if (instr >> 6) & 1:
+                return f"SKIP {SKIP_CONDS[low & 7]}{suffix}" if (instr >> 5) & 1 else f"RET{suffix}"
+            return f"CALL {low}{suffix}"
+        name = f"EV {low & 7}" if low & 16 else f"{low & 3}"
+        return f"IRQ {'CLEAR' if (instr >> 6) & 1 else 'SET'} {name}{suffix}"
     return f"{OP_NAMES[op]} 0x{instr & 0xFF:02X}{suffix}"
 
 
@@ -298,6 +321,14 @@ class PioState:
     mt_idx: int = 0
     mt_hits: int = 0
     mt_seen: int = 0
+    # ALU flags; serial CRC queue; global event flags; barrier (SM0's bits)
+    flag_z: int = 0
+    flag_c: int = 0
+    crc_q: int = 0
+    crc_qn: int = 0
+    ev: int = 0
+    sync_arr: int = 0
+    sync_rel: int = 0
 
     def diff(self, other):
         return [
@@ -333,9 +364,11 @@ class PioModel:
     mt_val: int = 0    # rule r: bits 8r+7:8r
     mt_mask: int = 0
     mt_rcfg: int = 0   # rule r: bits 7r+6:7r = {enable, trip, chain, pos[3:0]}
+    side_pin: int = 1    # PINCTL[2:0]
+    sync_mask: int = 0   # SYNC: barrier mask (the model runs SM0; the others never arrive)
     running: bool = True
     state: PioState = field(default_factory=PioState)
-    imem: list = field(default_factory=list)  # all four banks: 4 * imem_depth words
+    imem: list = field(default_factory=list)  # all eight banks: 8 * imem_depth words
     coverage: Counter = field(default_factory=Counter)
     tx_fifo: Fifo = field(default_factory=Fifo)
     rx_fifo: Fifo = field(default_factory=Fifo)
@@ -344,7 +377,7 @@ class PioModel:
 
     def __post_init__(self):
         if not self.imem:
-            self.imem = [i & 0x1F for i in range(4 * self.imem_depth)]  # JMP i (halt)
+            self.imem = [i & 0x1F for i in range(8 * self.imem_depth)]  # JMP i (halt)
 
     def reset(self):
         self.state = PioState()
@@ -383,14 +416,13 @@ class PioModel:
             raise ModelError(f"PC {self.state.pc} is past the {self.imem_depth}-word IMEM")
         return self.imem[self.pc_addr]
 
-    def _pre_cycle(self, instr, sm_in):
+    def _pre_cycle(self, instr, sm_in, issuing):
         """Bit clock and line coder for one state machine cycle. The bit clock
         updates at once (the instruction only reads its old pending flag); the
         line coder's update is returned, to run after the instruction, because
         the instruction reads its old values. Mirrors the RTL's registers."""
         s, cfg = self.state, self.linecfg
         op, sel, pol, low = instr >> 13, (instr >> 5) & 7, (instr >> 7) & 1, instr & 0x1F
-        issuing = s.delay_cnt == 0
         self._bc_pending_before = s.bc_pending
 
         # line coder setup and combinational values
@@ -512,12 +544,43 @@ class PioModel:
                 int(self.tx_empty), int(self.rx_full), int(s.osr_count == 0),
                 int(s.isr == s.osr)][src]
 
-    def _crc_feed(self, bits):
+    def _crc_step(self, d):
         c, poly = self.state.crc, self._crc_cfg()[0]
-        for d in bits:
-            fb = d ^ (c >> 31)
-            c = ((c << 1) & 0xFFFFFFFF) ^ (poly if fb else 0)
-        self.state.crc = c
+        fb = (d & 1) ^ (c >> 31)
+        self.state.crc = ((c << 1) & 0xFFFFFFFF) ^ (poly if fb else 0)
+
+    def _crc_feed(self, seq, count):
+        """Serial CRC: bit 0 of seq goes in now, bits 1..count-1 queue (crc_q,
+        exactly as the RTL register holds them, unused high bits included)."""
+        self._crc_step(seq)
+        self.state.crc_q = (seq >> 1) & 0x7F
+        self.state.crc_qn = (count - 1) & 7
+        self._crc_fed = True
+
+    def crc_use(self, instr):
+        """The instruction uses the CRC, so it holds while bits are queued."""
+        op, sel, s = instr >> 13, (instr >> 5) & 7, self.state
+        mov_op, mov_src = (instr >> 3) & 3, instr & 7
+        return ((op == OP_OUT and sel == 0 and s.crc_feed & 1) or
+                (op == OP_IN and sel == 0 and s.crc_feed & 2) or
+                (op == OP_SET and sel == 3) or
+                (op == OP_MOV and sel != 4 and mov_op != 3 and mov_src in (4, 5)))
+
+    def _end_cycle(self):
+        """Per-clock updates that run whether or not anything issued: the CRC
+        queue drains one bit, and the barrier (SM0 alone; the others never
+        arrive) arrives / releases."""
+        s = self.state
+        if s.crc_qn and not self._crc_fed:
+            self._crc_step(s.crc_q)
+            s.crc_q >>= 1
+            s.crc_qn -= 1
+        mask = self.sync_mask & 0xF
+        go = mask != 0 and ((s.sync_arr | ~mask) & 0xF) == 0xF
+        arr = (s.sync_arr & ~mask) if go else s.sync_arr
+        rel = (s.sync_rel | (s.sync_arr & mask)) if go else s.sync_rel
+        s.sync_arr = (arr | (self._arrive & ~s.sync_rel)) & 1
+        s.sync_rel = (rel & ~self._take) & 1
 
     def step(self, ui_in, uio7=0, pads=None):
         """Execute one clock edge with `ui_in` and the pads sampled at that edge.
@@ -533,7 +596,10 @@ class PioModel:
         self.sync = [(ui_in & 0xFF, pads & 0xF)] + self.sync[:-1]
         ui_in = pins_in(s, synced_ui, synced_pads, self.pincfg)
         instr = self.current_instr()
+        self._crc_fed = False
+        self._arrive = self._take = 0
         if not self.running:  # halted: nothing runs, nothing counts
+            self._end_cycle()
             return instr
         # random source and timer: the instruction sees this cycle's values
         low = 0x7F >> (7 - self.tmr_pre)
@@ -544,11 +610,16 @@ class PioModel:
         self._jit = (s.lfsr >> 8) & self.jit_mask & 7
         self._halt = False
         self._draw = False
-        post = self._pre_cycle(instr, ui_in)
+        held = s.delay_cnt == 0 and s.crc_qn != 0 and self.crc_use(instr)
+        post = self._pre_cycle(instr, ui_in, s.delay_cnt == 0 and not held)
         try:
+            if held:  # the CRC is still taking queued bits: nothing issues
+                self.coverage[("CRC", "hold")] += 1
+                return instr
             return self._execute(instr, ui_in)
         finally:
             post()
+            self._end_cycle()
             self.tx_fifo.settle(rd_hold=self.txn, wr_hold=False)
             self.rx_fifo.settle(rd_hold=False, wr_hold=self.txn)
             if self._draw:
@@ -585,10 +656,43 @@ class PioModel:
         if trip:
             self.coverage[("MATCH", "trip")] += 1
             if self.mt_cfg & 4:
-                s.irq |= 1 << (self.mt_cfg & 3)
+                if self.mt_cfg & 16:  # global event flag {mt_cfg[5], mt_cfg[1:0]}
+                    s.ev |= 1 << ((self.mt_cfg >> 3 & 4) | (self.mt_cfg & 3))
+                    self.coverage[("MATCH", "event")] += 1
+                else:
+                    s.irq |= 1 << (self.mt_cfg & 3)
             if self.mt_cfg & 8:
                 self._halt = True
                 self.coverage[("MATCH", "halt")] += 1
+
+    def _alu(self, instr):
+        s = self.state
+        aop, form = (instr >> 2) & 7, instr & 3
+        regs = [s.x, s.y, s.isr, s.osr]
+        if aop >= 6:  # INC / DEC
+            d, v = regs[form], 1
+        else:
+            d = s.y if form == 1 else s.x
+            v = [s.y, s.x, s.isr, s.osr][form]
+        if aop in (1, 5, 7):  # SUB, CMP, DEC: d + ~v + 1
+            total = d + (~v & 0xFF) + 1
+        elif aop in (0, 6):
+            total = d + v
+        else:
+            total = None
+        if total is None:
+            res = [0, 0, d & v, d | v, d ^ v][aop]
+            carry = 0
+        else:
+            res, carry = total & 0xFF, total >> 8 & 1
+        s.flag_z, s.flag_c = int(res == 0), carry
+        if aop != 5:  # CMP: flags only
+            if aop >= 6:
+                name = ALU_TARGETS[form].lower()
+            else:
+                name = "y" if form == 1 else "x"
+            setattr(s, name, res)
+        self.coverage[("ALU", ALU_OPS[aop])] += 1
 
     def _execute(self, instr, ui_in):
         s = self.state
@@ -633,10 +737,24 @@ class PioModel:
                 done = not pol or self._bc_pending_before
                 self.coverage[("WAIT_BIT", "realign" if not pol else ("release" if done else "stall"))] += 1
             elif sel & 3 == WAIT_IRQ:
-                done = (s.irq >> (low & 3) & 1) == pol
-                if done and pol:
-                    s.irq &= ~(1 << (low & 3))
+                glob, keep = low >> 4 & 1, low >> 3 & 1
+                flags, bit = (s.ev, low & 7) if glob else (s.irq, low & 3)
+                done = (flags >> bit & 1) == pol
+                if done and pol and not keep:
+                    if glob:
+                        s.ev &= ~(1 << bit)
+                    else:
+                        s.irq &= ~(1 << bit)
                 self.coverage[("WAIT_IRQ", f"pol{pol}", "release" if done else "stall")] += 1
+                if glob:
+                    self.coverage[("WAIT_EV", "keep" if keep else "take", "release" if done else "stall")] += 1
+            elif sel & 3 == WAIT_SYNC:
+                done = bool(s.sync_rel)
+                if done:
+                    self._take = 1
+                else:
+                    self._arrive = 1
+                self.coverage[("WAIT_SYNC", "release" if done else "stall")] += 1
             else:
                 done = ((ui_in >> (low & 7)) & 1) == pol
             self.coverage[("WAIT", f"pol{pol}", "release" if done else "stall")] += 1
@@ -650,7 +768,7 @@ class PioModel:
             src = {0: in_pins, 1: s.x, 2: s.y, 3: 0, 4: self._tmr_val, 5: self._rand,
                    6: s.isr, 7: s.osr}[sel]
             if sel == 0 and s.crc_feed & 2:  # highest of the n bits first
-                self._crc_feed([(in_pins & mask) >> i & 1 for i in reversed(range(count))])
+                self._crc_feed(bitrev8(((in_pins & mask) << (8 - count)) & 0xFF), count)
             if sel == 5:
                 self._draw = True
             if sel == 4:  # TIMER: read and restart
@@ -666,7 +784,7 @@ class PioModel:
         elif op == OP_OUT:
             data = s.osr & mask
             if sel == 0 and s.crc_feed & 1:  # LSB first
-                self._crc_feed([s.osr >> i & 1 for i in range(count)])
+                self._crc_feed(s.osr, count)
             if sel == 0:
                 if s.lc_tx:  # line coder: only the coded pin(s) change
                     s.pins_out = self._lc_pins_out()
@@ -682,7 +800,7 @@ class PioModel:
                 s.isr = data
             s.pc = data & pc_mask if sel == 5 else next_pc
             if sel == 5 and count >= 6:  # far jump
-                s.bank = data >> 5 & 3
+                s.bank = data >> 5 & 7
             s.osr = s.osr >> count
             s.osr_count = max(0, s.osr_count - count)
             self.coverage[("OUT", OUT_DESTS[sel])] += 1
@@ -759,17 +877,20 @@ class PioModel:
                 s.y = result
             elif sel == 3:  # FRAME: the matcher starts a new frame
                 s.mt_idx = s.mt_hits = 0
+            elif sel == 4:  # ALU
+                self._alu(instr)
             elif sel == 6:
                 s.isr = result
             elif sel == 7:
                 s.osr = result
                 s.osr_count = 8
             s.pc = (result & pc_mask) if sel == 5 else next_pc
-            if sel == 5:  # far jump: bits 6:5 are the bank
-                s.bank = result >> 5 & 3
+            if sel == 5:  # far jump: bits 7:5 are the bank
+                s.bank = result >> 5 & 7
             self.coverage[("MOV", MOV_DESTS[sel])] += 1
-            self.coverage[("MOV_SRC", MOV_SRCS[mov_src])] += 1
-            self.coverage[("MOV_OP", MOV_OPS[mov_op] or "NONE")] += 1
+            if sel != 4:
+                self.coverage[("MOV_SRC", MOV_SRCS[mov_src])] += 1
+                self.coverage[("MOV_OP", MOV_OPS[mov_op] or "NONE")] += 1
 
         elif op == OP_SET:
             if sel == 0:
@@ -806,17 +927,29 @@ class PioModel:
             self.coverage[("SET", SET_DESTS[sel])] += 1
             s.pc = next_pc
 
-        elif (instr >> 7) & 1:  # CALL / RET
-            if (instr >> 6) & 1:
-                s.bank, s.pc = s.link >> 5 & 3, s.link & 0x1F
+        elif (instr >> 7) & 1:  # CALL / RET / SKIP
+            if (instr >> 6) & 1 and (instr >> 5) & 1:
+                z, c = s.flag_z, s.flag_c
+                skip = [z, not z, c, not c, c and not z, (not c) or z, True, False][low & 7]
+                s.pc = (next_pc + (1 if skip else 0)) & pc_mask
+                self.coverage[("SKIP", SKIP_CONDS[low & 7])] += 1
+                self.coverage[("SKIP", "skip" if skip else "next")] += 1
+            elif (instr >> 6) & 1:
+                s.bank, s.pc = s.link >> 5 & 7, s.link & 0x1F
                 self.coverage[("CALL", "ret")] += 1
             else:
                 s.link = (s.bank << 5) | next_pc
                 s.pc = low
                 self.coverage[("CALL", "call")] += 1
-        else:  # IRQ: set or clear a flag
+        else:  # IRQ: set or clear a flag (index[4]: a global event flag)
             clear = (instr >> 6) & 1
-            if clear:
+            if low & 16:
+                if clear:
+                    s.ev &= ~(1 << (low & 7))
+                else:
+                    s.ev |= 1 << (low & 7)
+                self.coverage[("EV", "clear" if clear else "set")] += 1
+            elif clear:
                 s.irq &= ~(1 << (low & 3))
             else:
                 s.irq |= 1 << (low & 3)
@@ -824,8 +957,9 @@ class PioModel:
             s.pc = next_pc
 
         field = (instr >> 8) & 0x1F
-        if field & 0x10:  # side-set pin 1, even while stalled
-            s.pins_out = (s.pins_out & ~0x02 & 0xFF) | (((field >> 3) & 1) << 1)
+        if field & 0x10:  # side-set (PINCTL pin, 1 after reset), even while stalled
+            p = self.side_pin & 7
+            s.pins_out = (s.pins_out & ~(1 << p) & 0xFF) | (((field >> 3) & 1) << p)
             self.coverage[("SIDE", (field >> 3) & 1)] += 1
         if not stalled:
             s.delay_cnt = (0 if (op == OP_SET and sel == 7) else field & 7) + self._jit
@@ -859,6 +993,9 @@ def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov
     goals |= {("STATUS", src) for src in STATUS_SRCS}
     goals |= {("SIDE", v) for v in (0, 1)} | {("DELAY", "wait")}
     goals |= {("MATCH", o) for o in ("hit", "chain", "trip", "halt")} | {("JITTER", "added")}
+    goals |= {("ALU", o) for o in ALU_OPS}
+    goals |= {("SKIP", c) for c in SKIP_CONDS} | {("SKIP", o) for o in ("skip", "next")}
+    goals |= {("EV", o) for o in ("set", "clear")} | {("CRC", "hold")}
     if include_unimplemented:
         goals |= {("UNIMPL", OP_NAMES[op]) for op in UNIMPLEMENTED_OPS}
     return goals

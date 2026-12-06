@@ -53,8 +53,16 @@ def imem_depth(dut):
     return 32  # SM0 runs bank 0: words 0-31
 
 
-def imem(dut):
-    return dut.user_project.blk0.instruction_memory
+def poke_imem(dut, addr, word):
+    """Backdoor write of block 0's IMEM word addr. The memory reads
+    synchronously, so a word a port is showing (the one SM0 runs now) is also
+    updated in that port's output register."""
+    f = dut.user_project.blk0.imem
+    f.mem[addr].value = word
+    if _int(f.sa0) == addr:
+        f.qA.value = word
+    if _int(f.sa1) == addr:
+        f.qB.value = word
 
 
 def _int(handle):
@@ -92,6 +100,13 @@ def dut_state(dut):
         mt_idx=_int(s.mt_idx),
         mt_hits=_int(s.mt_hits),
         mt_seen=_int(s.mt_seen),
+        flag_z=_int(s.flag_z),
+        flag_c=_int(s.flag_c),
+        crc_q=_int(s.crc_q),
+        crc_qn=_int(s.crc_qn),
+        ev=_int(dut.user_project.bus.ev),
+        sync_arr=_int(dut.user_project.bus.arrived) & 1 if _int(dut.user_project.bus.arrived) is not None else None,
+        sync_rel=_int(dut.user_project.bus.released) & 1 if _int(dut.user_project.bus.released) is not None else None,
         **{f: _int(getattr(s, f)) for f in (
             "lc_rx", "lc_tx", "lc_tx_lvl", "lc_tx_last", "lc_rx_prev", "lc_rx_last",
             "lc_rx_bit", "lc_err", "lc_tx_run", "lc_rx_run")},
@@ -161,9 +176,9 @@ async def reset_and_load(dut, program, depth):
     """Hold reset, deposit IMEM directly (unwritten words are JMP-to-self)."""
     await FallingEdge(dut.clk)
     dut.rst_n.value = 0
-    for addr in range(4 * depth):  # every bank: far jumps can reach them all
+    for addr in range(8 * depth):  # every bank: far jumps can reach them all
         word = program[addr] if addr < len(program) else (addr & 0x1F)
-        imem(dut)[addr].value = word
+        poke_imem(dut, addr, word)
     await ClockCycles(dut.clk, 2)
 
 
@@ -242,7 +257,7 @@ def randomize_aux(dut, model, rng):
         "rand_mask": rng.choice([0xFF, 0x01, 0x03, rng.getrandbits(8)]),
         "jit_mask": rng.choice([0, 0, 0, rng.randint(1, 7)]),
         "tmr_pre": rng.choice([0, 0, 1, 2, rng.randrange(8)]),
-        "mt_cfg": (int(rng.random() < 0.15) << 3) | rng.getrandbits(3),
+        "mt_cfg": (int(rng.random() < 0.15) << 3) | rng.getrandbits(3) | (rng.getrandbits(2) << 4),
         "mt_val": mt_val,
         "mt_mask": mt_mask,
         "mt_rcfg": mt_rcfg,
@@ -250,6 +265,14 @@ def randomize_aux(dut, model, rng):
     for name, value in regs.items():
         getattr(sm(dut), name).value = value
         setattr(model, name, value)
+    # side-set pin (PINCTL[2:0], mostly the default pin 1) and the barrier
+    # mask (SM0 in it, so WAIT SYNC releases, or not, so it stalls)
+    side_pin = rng.choice([1, 1, rng.randrange(8)])
+    sm(dut).pinctl.value = side_pin
+    model.side_pin = side_pin
+    sync_mask = rng.choice([1, 1, 0, 3])
+    dut.user_project.spi.sync_mask.value = sync_mask
+    model.sync_mask = sync_mask
 
 
 def resume_if_halted(dut, model):
@@ -303,11 +326,17 @@ def random_instr(rng, n):
     if op == OP_MOV:
         if rng.random() < 0.15:  # MOV Y, X, so JMP X!=Y sometimes falls through
             return encode_mov(2, 1, 0, delay)
+        if rng.random() < 0.3:  # ALU: MOV destination 4, [4:2] op, [1:0] operands
+            return encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), delay)
         dest = rng.choice([d for d in range(8) if MOV_DESTS[d] != "PC"])
         return encode_mov(dest, rng.randrange(8), rng.randrange(4), delay)
     if op == OP_PUSH:  # non-blocking (the RX FIFO is never read here), IfFull sometimes
         return encode(OP_PUSH, rng.choice([0, 0, 2]), 0, delay)
     if op == OP_IRQ:
+        if rng.random() < 0.3:  # SKIP cond (bits 7:5 = 111)
+            return encode(OP_IRQ, 0b111, rng.randrange(8), delay)
+        if rng.random() < 0.2:  # a global event flag (index[4])
+            return encode(OP_IRQ, rng.getrandbits(1) << 1, 16 | rng.randrange(8), delay)
         if rng.random() < 0.3:  # CALL / RET (bit 7 set)
             return encode(OP_IRQ, 0b100 | (rng.getrandbits(1) << 1), rng.randrange(n), delay)
         # IRQ SET / CLEAR, mostly on flags 0-1, which the WAIT IRQs above use
@@ -329,6 +358,11 @@ def random_program(rng, depth):
             [encode(OP_IRQ, 0, f, 0), encode(OP_WAIT, 0b100 | 2, f, 0), encode_mov(1, f, 3, 0)],
             # MOV Y, X; JMP X!=Y (not taken)
             [encode_mov(2, 1, 0, 0), encode(OP_JMP, 5, rng.randrange(n), 0)],
+            # an ALU operation, then SKIP on its flags
+            [encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), 0),
+             encode(OP_IRQ, 0b111, rng.randrange(6), 0)],
+            # the CRC takes OUT PINS bits; an 8-bit OUT queues 7, so MOV X, CRC holds
+            [encode(OP_SET, 3, 0b00011, 0), encode(OP_OUT, 0, 8, 0), encode_mov(1, 5, 0, 0)],
         ])
         i = rng.randrange(n - len(snippet))
         body[i:i + len(snippet)] = snippet
@@ -402,7 +436,7 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
             for name in STATE_REGS:
                 if rng.random() < refill_p:
                     deposit(dut, model, name, interesting_byte(rng))
-            if rng.random() < 1 / 300:
+            if rng.random() < 1 / 100:  # often enough that the matcher goals all get hit
                 randomize_host_regs(dut, model, rng)
         if model.state.delay_cnt:
             # Nothing issues this cycle, so don't spend a word on it
@@ -420,7 +454,7 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
             retries += 1
             if retries > 4:
                 pending = None
-        imem(dut)[model.pc_addr].value = word
+        poke_imem(dut, model.pc_addr, word)
         model.imem[model.pc_addr] = word
         await clock_and_check(dut, model, sb, interesting_byte(rng))
     return model
@@ -437,6 +471,9 @@ def random_words(rng):
             yield encode(OP_SET, 5, rng.getrandbits(5), rng.getrandbits(5))
         elif r < 4 / 16:
             yield encode(rng.choice([OP_IN, OP_OUT]), 0, 1, rng.getrandbits(5))
+        elif r < 5 / 16:  # an ALU operation, then SKIP on its flags
+            yield encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), rng.getrandbits(5))
+            yield encode(OP_IRQ, 0b111, rng.randrange(8), rng.getrandbits(5))
         else:
             yield rng.getrandbits(16)
 
@@ -517,6 +554,9 @@ async def test_async_reset_mid_program(dut):
         await ReadOnly()
         got = dut_state(dut)
         assert not got.diff(PioState()), f"async reset did not clear state: {got}"
+        # hold reset over one clock edge: the instruction memory reads
+        # synchronously, so it fetches the reset word on an edge in reset
+        await RisingEdge(dut.clk)
 
         await release_reset(dut, model, rng, randomize_state=False)
         sb.history.clear()

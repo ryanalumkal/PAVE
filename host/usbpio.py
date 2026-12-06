@@ -245,14 +245,19 @@ def device_program():
 REPLY_TIMEOUT_BITS = 18
 
 
-def host_program(sm_hz=50_000_000):
+def host_program(sm_hz=50_000_000, lossy_ack=False):
     """TX FIFO, per transaction: packets [nbits - 1, bytes...] (the program
     sends SYNC), at most 16 bytes, which is a token and an 8-byte DATA packet.
     The driver writes them all and then sets F_GO, so a slow host (one byte
     at a time over JTAG) never leaves a packet short. When the FIFO runs empty
     the program receives the reply; a DATA reply that arrives intact is ACKed
     (bank 3). The reply goes to the RX FIFO, and F_DONE is set. While idle,
-    with F_KEEPALIVE, an EOP goes out every 1 ms."""
+    with F_KEEPALIVE, an EOP goes out every 1 ms.
+
+    lossy_ack (fault injection): before ACKing, IN RAND; the ACK is dropped
+    when the random byte (ANDed with the RAND mask) is 0, so the device never
+    hears it and must resend. Host(ack_loss=k) sets the mask for a 2^-k chance
+    and seeds the random source, so a run fails the same way every time."""
     a = P.Asm()
     # ---- bank 0: idle (keep-alive) ------------------------------------------
     a.org(0)
@@ -331,10 +336,14 @@ def host_program(sm_hz=50_000_000):
     # ---- bank 3: ACK an intact DATA reply ---------------------------------------
     a.org(3)
     a.label("ack")
+    if lossy_ack:
+        a(P.in_(P.RAND, 8), P.mov(X, ISR))
+        a.jmp("ack_end", P.NOT_X)                 # dropped
     a.call("a_txon")                              # and SYNC
     a(P.set_osr(U.handshake(U.PID_ACK)[0]))
     a.call("a_tx8")
     a.call("a_eop")
+    a.label("ack_end")
     a.far("done")
     _tx_routines(a, HOST_TX_DIRS, HOST_IDLE_DIRS, HOST_SE0, "a_", sync=True)
     return a
@@ -415,10 +424,15 @@ def _exec(*instrs):
 
 
 class Host:
-    """Chip as USB host (SM0)."""
+    """Chip as USB host (SM0).
 
-    def __init__(self, sm_hz, block=0):
+    ack_loss=k (1-8) drops each ACK the host would send with probability
+    2^-k, from the given seed: the same seed drops the same ACKs."""
+
+    def __init__(self, sm_hz, block=0, ack_loss=0, seed=0xACE1):
+        assert 0 <= ack_loss <= 8
         self.sm_hz, self.block = sm_hz, block
+        self.ack_loss, self.seed = ack_loss, seed
         self.s0, self.s1, self.sb = P.block_sms(block)
 
     def setup(self, pins=True):
@@ -430,7 +444,11 @@ class Host:
         yield P.cmd_select(self.s0)
         for t in P.cmd_crc(*P.CRC_USB16):
             yield t
-        yield from _load(host_program(self.sm_hz), self.s0, base=1, txn=False)
+        yield from _load(host_program(self.sm_hz, lossy_ack=self.ack_loss > 0),
+                         self.s0, base=1, txn=False)
+        if self.ack_loss:
+            yield P.cmd_rand_mask((1 << self.ack_loss) - 1)
+            yield P.cmd_seed(self.seed)
         yield P.cmd_ctrl(P.CTRL_SM_RST)
         yield from _exec(P.set_(PINS, HOST_J), P.set_(PINDIRS, HOST_IDLE_DIRS))
         yield P.cmd_ctrl(P.CTRL_RUN)

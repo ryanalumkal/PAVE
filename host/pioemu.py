@@ -1,4 +1,4 @@
-`# SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
+# SPDX-FileCopyrightText: © 2026 Ryan Neil Alumkal
 # SPDX-License-Identifier: Apache-2.0
 """Shared host-side library for the protocol emulator.
 
@@ -42,15 +42,20 @@ CMD_READ_RX = 0x30
 CMD_CTRL = 0x40
 CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
 CMD_CLKDIV = 0x60  # then {hi, lo}: one instruction every {hi, lo} + 1 clocks
+CMD_AUX = 0x70     # | 0 seed {hi, lo}, 1 RAND mask, 2 jitter mask, 3 timer prescaler,
+                   #   4 matcher setup, 5 readback only, 8-11 matcher rule 0-3; data
+                   #   bytes return {tripped rules, hit rules} (see cmd_rule())
 CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
 CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
 CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
+                   #   (one setup per block, shared by its two state machines; no reset)
 CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
 CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
 CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
 CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
                    #   a following byte returns the IRQ flags {block 1, block 0}
 CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
+                   #   (one EXEC register for all four: a pending EXEC runs the latest one)
 
 # Four state machines in two blocks (SM0-SM1 block 0, SM2-SM3 block 1; each
 # block has its own 128-word instruction memory and four IRQ flags). SELECT
@@ -217,6 +222,52 @@ def cmd_linecfg(pin=0, diff=False, nrzi=False, idle=0, stuff=0, stuff_ones=True)
     return [CMD_LINECFG, lo, hi]
 
 
+def cmd_seed(seed):
+    """Seed the random source (16 bits; 0 counts as 1). It steps once per state
+    machine cycle, so the same seed and program give the same run."""
+    return [CMD_AUX, (seed >> 8) & 0xFF, seed & 0xFF]
+
+
+def cmd_rand_mask(mask):
+    """IN RAND reads the random byte ANDed with mask: with k bits set it is 0
+    with probability 2^-k (IN RAND / MOV X, ISR / JMP !X branches that often)."""
+    return [CMD_AUX | 1, mask & 0xFF]
+
+
+def cmd_jitter(mask):
+    """Each instruction's delay grows by (random & mask) cycles, mask 0-7 (0: off)."""
+    return [CMD_AUX | 2, mask & 7]
+
+
+def cmd_timer(prescale=0):
+    """IN TIMER counts state machine cycles divided by 2^prescale (0-7), up to 255."""
+    return [CMD_AUX | 3, prescale & 7]
+
+
+def cmd_matcher(irq=None, halt=False):
+    """What a tripped rule does: set IRQ flag irq (0-3) and/or halt the state
+    machine. Also clears the tripped-rule flags (cmd_match_read())."""
+    v = (0 if irq is None else 4 | (irq & 3)) | (8 if halt else 0)
+    return [CMD_AUX | 4, v]
+
+
+MATCH_ANY = 15  # rule position: any byte of the frame
+
+
+def cmd_rule(r, value, mask=0xFF, pos=MATCH_ANY, chain=False, trip=False, enable=True):
+    """Matcher rule r (0-3): hit a pushed byte equal to value in the mask bits, at
+    position pos of the frame (MOV FRAME starts one; MATCH_ANY: any position,
+    and positions stop counting at 15). chain: only after rule r-1 hit an
+    earlier byte of the frame. trip: a hit trips the matcher (cmd_matcher())."""
+    cfg = (pos & 15) | (chain << 4) | (trip << 5) | (enable << 7)
+    return [CMD_AUX | 8 | (r & 3), value & 0xFF, mask & 0xFF, cfg]
+
+
+def cmd_match_read():
+    """Reply[1] is {rules tripped since cmd_matcher(), rules hit this frame}."""
+    return [CMD_AUX | 5, 0x00]  # 0x75 writes nothing: just the readback
+
+
 def cmd_write_tx(data):
     return [CMD_WRITE_TX] + [d & 0xFF for d in data]
 
@@ -264,6 +315,8 @@ FIFO_RX_COMMIT, FIFO_RX_DISCARD, FIFO_TX_COMMIT, FIFO_TX_REWIND, FIFO_TX_FLUSH =
 MOV_STATUS = 3           # MOV op 3: a status bit (STATUS_* sources below)
 STATUS_IRQ0, STATUS_TX_EMPTY, STATUS_RX_FULL, STATUS_OSR_EMPTY, STATUS_ISR_EQ_OSR = 0, 4, 5, 6, 7
 MOV_CRC_OK, MOV_CRC = 4, 5  # MOV sources: 1 if the CRC matches the check value; its top byte
+TIMER, RAND = 4, 5       # IN sources: cycles since the last IN TIMER (and restart); random byte
+FRAME = 3                # MOV destination 3: the matcher starts a new frame (source unused)
 
 
 # ---------------------------------------------------------------------------

@@ -30,10 +30,10 @@ Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]
 |--------|-------------|---------|
 | `000`  | `JMP`       | Jump (within the bank) always, or on `!X`, `X--`, `!Y`, `Y--`, `X != Y`, `PIN0` (pin 0 high), `PIN1` (pin 1 high). While the line coder receives, `PIN0`/`PIN1` see what `IN PINS` sees |
 | `001`  | `WAIT`      | Source `00` (GPIO): stall until pin `index` matches the polarity. Source `01` (BIT): wait for the bit clock, see Bit clock. Source `10` (IRQ): stall until IRQ flag `index[1:0]` matches the polarity |
-| `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / ISR / OSR into the ISR |
+| `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / `TIMER` / `RAND` / ISR / OSR into the ISR |
 | `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR. `OUT PC` with 6 or more bits is a far jump |
 | `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags) |
-| `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump |
+| `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump. `MOV FRAME` starts a new frame for the matcher |
 | `110`  | `IRQ`       | Set IRQ flag `index[1:0]`, or clear it when bit 6 is set. With bit 7 set: `CALL` / `RET` |
 | `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS, control the CRC unit (`SET CRC`), the line coder (`SET LINE`) or the FIFOs (`SET FIFO`), or load OSR with an 8-bit constant |
 
@@ -84,7 +84,9 @@ a few microseconds. They have no RP2040 equivalent unless noted.
   room, so the host can't overwrite them, and STATUS shows `TX_EMPTY` only once nothing is unread or held.
 - **EXEC.** The host's EXEC command runs one instruction on a state machine, next, even while it is halted,
   without advancing its PC. The host uses it to set registers and IRQ flags, or to start a program at any
-  address. RP2040 has the same feature (`SMx_INSTR`).
+  address. RP2040 has the same feature (`SMx_INSTR`). All four state machines share one EXEC register, which
+  holds the last instruction sent: an EXEC still waiting to run (behind a delay or a stall) runs the newest one,
+  even if that was sent to another state machine. Wait for one to finish before sending the next.
 
 ### Bit clock
 
@@ -118,7 +120,10 @@ to do itself. Any CRC up to 32 bits works:
 | `CRC_SMBUS8` | SMBus PEC (CRC8) |
 
 The host sets the polynomial, start value and check value with the CRC command (`cmd_crc()`), and the program
-does the rest:
+does the rest. The two state machines of a block share these setups, though each has its own CRC register. A
+CRC command sets up the block of every selected state machine. The setups have no reset, so write them before
+a program uses the CRC unit. To run two protocols that need different CRCs at the same time, put them in different
+blocks:
 
 - **Feeding.** While enabled, every bit an `OUT PINS` shifts out goes into the CRC, LSB first (wire order). So
   does every bit an `IN PINS` shifts in, in arrival order.
@@ -140,7 +145,7 @@ does the rest:
 The register is MSB-aligned to 32 bits, which is why one unit handles every width: `cmd_crc()` shifts the
 values up for you. Always send all 4 bytes of each value.
 
-Each state machine has a second setup, B, up to 16 bits wide (CRC command `0xA4`-`0xA6`; `cmd_crc(...,
+Each block has a second setup, B, up to 16 bits wide (CRC command `0xA4`-`0xA6`; `cmd_crc(...,
 setup_b=True)`). `SET CRC` with bit 4 set restarts the CRC with setup B instead. USB needs both: CRC5 on tokens
 and CRC16 on data.
 
@@ -191,11 +196,68 @@ For low-speed USB with D+ on pin 0 and D- on pin 1 (J is D+ low): `cmd_linecfg(p
 idle=0, stuff=6)`. `SET LINE` doesn't produce SYNC or EOP: the program sends SYNC as data bits and drives the
 SE0 of EOP itself with `SET PINS`.
 
+### Timer, random source and matcher
+
+Three small units per state machine turn the chip from a protocol emulator into a test instrument: it can
+measure an unknown signal, inject faults that repeat exactly, and watch a bus for traffic it shouldn't carry.
+The host sets them up with the AUX command (`0x7s`, see SPI host interface); `pioemu.py` has a builder for each.
+
+**Timer.** `IN TIMER, n` (IN source 4) reads the state machine cycles since the last `IN TIMER`, then restarts
+the count. With prescaler `p` (`cmd_timer(p)`, 0-7) it counts once every `2^p` cycles, so it covers from 20 ns to
+about 0.65 ms per count at 50 MHz. It stops at 255. Measuring a pulse takes four words:
+
+```
+wait 1 pin 0
+in TIMER, 8      ; restart at the rising edge
+wait 0 pin 0
+in TIMER, 8      ; ISR = the pulse width, in clock cycles (2 or more) / 2^p
+push
+```
+
+That is enough for autobaud: measure the shortest pulse over a few bytes.
+
+**Random source.** A 16-bit LFSR, seeded by the host (`cmd_seed()`; 0 counts as 1; reset seed `0xACE1`).
+`IN RAND, n` (IN source 5) reads its low byte ANDed with a mask (`cmd_rand_mask()`, default `0xFF`). With `k`
+mask bits set, the value is 0 with probability `2^-k`, so `IN RAND, 8` / `MOV X, ISR` / `JMP !X, fault`
+takes the fault path that often.
+
+The LFSR moves on only when a value is drawn (8 steps per draw), never with time. The `k`-th draw after
+seeding is the same no matter how the program's timing varies, for example a slower host or a bus that
+answers later. So a seed reproduces a run's faults exactly, on hardware as well as in simulation. A CTRL state
+machine reset leaves the LFSR alone, so seed first, then reset and run.
+
+**Jitter.** With a jitter mask (`cmd_jitter(m)`, 1-7), every instruction's delay grows by `random & m`
+cycles, up to 7 more. That shakes the timing of any program, unchanged, to show how a peer copes with
+a sender that is slow or uneven. Each instruction with jitter is one draw from the random source.
+
+**Matcher.** Watches every byte the program pushes, at bus speed. It also sees a byte that a non-blocking
+`PUSH` drops because the RX FIFO is full, so it keeps up even when the host can't. A sniffer program
+(a receiver that never drives the bus) decodes the bytes, and the matcher judges them. Four rules
+(`cmd_rule()`), each:
+
+| Field | Meaning |
+|---|---|
+| value, mask | The byte matches when it equals value in the mask bits |
+| pos | Its position in the frame, 0-14, or 15 for any. `MOV FRAME, src` (MOV destination 3) starts a frame at position 0 |
+| chain | Only after rule `r-1` hit an earlier byte of this frame (rule 0 ignores it) |
+| trip | A hit trips the matcher |
+
+A hit sets the rule's hit flag until the next frame. What a trip does is set with `cmd_matcher()`:
+
+- Set an IRQ flag. Another state machine can `WAIT 1 IRQ` on it and drive a pin, to reset the device under
+  test or open a bus switch. The host sees the flag with SELECT.
+- Halt the state machine, so the bytes up to the match stay in the RX FIFO for the host to inspect.
+
+Tripped rules stay flagged until the next `cmd_matcher()`, and `cmd_match_read()` returns them with the hit
+flags. For example, "a write to register `0x10` of the EEPROM at `0x50`" on an I2C sniffer is rule 0:
+`0xA0` at position 0, and rule 1: `0x10`, chained, with trip.
+
 ### Four state machines in two blocks
 
 SM0-SM3 are identical. Each has its own registers, FIFOs, clock divider, bit clock, line coder and CRC unit, and
 the host sets each one up separately with SELECT. SM0 and SM1 form block 0, SM2 and SM3 block 1. The two state
-machines of a block share its instruction memory and four IRQ flags; all four share the pins.
+machines of a block share its instruction memory, four IRQ flags and CRC setups; all four share the pins and
+the EXEC register.
 
 - **Programs.** Each block's instruction memory holds 128 words in four banks. The first state machine of a
   block starts in bank 0 and the second in bank 1 by default (their home banks, set with SMCFG). A program of up
@@ -305,9 +367,10 @@ shifts in, `MISO` returns the status byte.
 | `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32) in the bank of each selected state machine. Allowed while running |
 | `0x5a` | WRITE_IMEM | `{hi, lo}` per word | The same, starting at address `16 + a` |
 | `0x60` | CLKDIV | `{hi, lo}` | The state machine executes one instruction every `{hi, lo} + 1` clocks (default 0: every clock). Takes effect at once, even while running. Only `rst_n` resets it |
+| `0x7s` | AUX | see effect | Timer, random source and matcher (see Timer, random source and matcher). `s = 0`: seed, `{hi, lo}`. `1`: RAND mask, 1 byte (default `0xFF`). `2`: jitter mask, 1 byte, bits 2:0 (default 0, off). `3`: timer prescaler, 1 byte, bits 2:0. `4`: matcher setup, 1 byte `{halt, IRQ on, IRQ flag[1:0]}`; also clears the tripped-rule flags. `5`: nothing (readback only). `8`-`B`: rule `s - 8`, 3 bytes: value, mask, `{enable, -, trip, chain, pos[3:0]}`. Every data byte returns `{tripped rules[3:0], hit rules[3:0]}` |
 | `0x20` | WRITE_TX | data bytes | Pushes each byte into the TX FIFO. A byte sent while the FIFO is full is dropped and sets `TX_OVF` |
 | `0x30` | READ_RX | one dummy byte per byte read | Pops one byte from the RX FIFO per byte clocked out. Reads while empty return `0x00` and set `RX_UDF` |
-| `0xAs` | CRC | 4 bytes, MSB first | CRC setup, MSB-aligned to bit 31: `s = 0` polynomial, `1` start value, `2` check value. `s = 4`-`6`: the same for setup B (its top 16 bits). Default 0 |
+| `0xAs` | CRC | 4 bytes, MSB first | CRC setup, MSB-aligned to bit 31: `s = 0` polynomial, `1` start value, `2` check value. `s = 4`-`6`: the same for setup B (its top 16 bits). One set per block, with no reset: write it before use |
 | `0x9p` | BITCLK | none, or `{hi, lo}` | `p = {resync, pin[2:0]}`: re-align the bit clock on transitions of state machine pin `pin` while `resync` is set. `{hi, lo}`: bit clock period in quarter state machine cycles (default 40: 10 cycles per bit) |
 | `0xB0` | LINECFG | 2 bytes, `[7:0]` then `[11:8]` | Line coder setup (see Line coder). Default 0 |
 | `0x80` | PINCFG | 1 byte | Pad modes of pins 0-3, 2 bits each (see Pins). Default `0x02` |
@@ -317,13 +380,14 @@ shifts in, `MISO` returns the status byte.
 | `0xEm` | SELECT | none, or 1 to read | `m[k]`: SM `k`. The state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the IRQ flags, block 0 in `[3:0]` and block 1 in `[7:4]` |
 | `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps) |
 
-SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG and EXEC; each state machine
-has its own copy of everything these set. With both selected, writes go to both, which starts them on the same
+SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, AUX, BITCLK, CRC, LINECFG, SMCFG and EXEC; each state machine
+has its own copy of everything these set, except the CRC setups (one per block) and the EXEC instruction (one for
+all four). With both selected, writes go to both, which starts them on the same
 clock (`0xE3`, then `0x41`). STATUS and READ_RX read the lowest-numbered selected state machine.
 PINCFG and OWNER are shared. After reset SM0 is selected, so a host that never sends SELECT
 drives SM0 alone.
 
-Unknown commands (`0x7?`) are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
+Every command code is now in use; bytes after a command that doesn't take them are ignored until `CS_N` goes high. Every CTRL command writes the run bit, so `0x44` (reset)
 also halts. Common CTRL bytes: `0x41` run, `0x40` halt, `0x42` single-step, `0x4C` halt + reset + flush.
 
 Status byte, MSB first: `{RUNNING, TX_FULL, TX_EMPTY, RX_FULL, RX_EMPTY, TX_OVF, RX_UDF, 1}`, for the state
@@ -419,6 +483,11 @@ Replies start about 2.7 bit times after the end of a packet; USB allows 2 to 7.5
 toggles (DATA0/DATA1), retries and the control-transfer stages, and applies a new address with
 `set_address()` after the status stage of SET_ADDRESS.
 
+Fault injection: `Host(ack_loss=k, seed=s)` loads a host program that drops each ACK with probability `2^-k`
+(an `IN RAND` before it). The device then resends its reply until an ACK gets through, which tests a device's
+retry handling. The same seed drops the same ACKs. `cmd_jitter()` on either side shakes the bit timing
+with no program change.
+
 ### CAN
 
 Classical CAN (2.0A, 11-bit identifiers) was added after the RTL was finished, as programs only:
@@ -460,7 +529,7 @@ The design is checked in simulation with cocotb and with formal proofs:
 cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
 make protocols   # the six protocol programs, low-speed USB and CAN: against software peers, and chip to chip
-make IMEM_LATCH=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks
+make IMEM_LATCH=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
                  # the same with the latch instruction memory the chip is built with
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
 ../formal/run_formal.sh
@@ -479,6 +548,9 @@ make rig         # the DE1-SoC test rig top level, with the testbench playing th
   IRQ flags, OWNER and SELECT. `test/test_multi.py` runs USB in block 0 and CAN in block 1 of both chips at once.
 - `test/test_features.py` and `test/test_two_sm.py` test EXEC, far jumps, status bits, FIFO transactions, CRC
   setup B, the second state machine, pin bases and IRQ flags.
+- `test/test_aux.py` tests the timer (pulse widths, prescaler, saturation), the random source (the LFSR
+  sequence, independent of timing), jitter, and the matcher (positions, chaining, frames, IRQ, halt, dropped
+  bytes). `test/test_usb.py` also runs a host with lossy ACKs against a device chip, twice from one seed.
 - `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run
   against the gate-level netlist.
 

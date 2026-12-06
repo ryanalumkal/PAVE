@@ -18,7 +18,14 @@
   reg        f_sm_rst;   // the last edge applied a CTRL soft reset
   reg        f_counting; // the last edge counted down a delay
   reg        f_stall;    // the instruction issued at the last edge stalled
-  reg [2:0]  f_delay_cnt;
+  reg [3:0]  f_delay_cnt;
+  reg [2:0]  f_jit;      // the jitter the last edge's instruction got
+  reg        f_was_reset;  // rst_n has been low
+  reg [7:0]  f_tmr;
+  reg        f_tmr_read; // IN TIMER issued at the last edge
+  reg        f_sm_exec;  // the last edge was a state machine cycle
+  reg [3:0]  f_mt_hits, f_mt_irq;
+  reg        f_mt_frame, f_mt_halt, f_ctrl;
   reg [15:0] f_instr;
   reg [4:0]  f_pc;
   reg [7:0]  f_x, f_y, f_isr, f_osr, f_pins_out, f_pins_oe;
@@ -47,7 +54,17 @@
     f_rst_n_q    <= rst_n;
     f_exec       <= issue;
     f_sm_rst     <= sm_rst;
-    f_counting   <= sm_exec && !sm_rst && delay_cnt != 3'd0;
+    f_counting   <= sm_exec && !sm_rst && delay_cnt != 4'd0;
+    f_jit        <= jit;
+    f_was_reset  <= f_was_reset || !rst_n;
+    f_tmr        <= tmr;
+    f_tmr_read   <= tmr_read;
+    f_sm_exec    <= sm_exec;
+    f_mt_hits    <= mt_hits;
+    f_mt_irq     <= mt_irq;
+    f_mt_frame   <= mt_frame;
+    f_mt_halt    <= mt_halt;
+    f_ctrl       <= hcmd && (host_op == CMD_CTRL);
     f_stall      <= stall;
     f_delay_cnt  <= delay_cnt;
     f_instr      <= instr_reg;
@@ -112,8 +129,8 @@
     if (!rst_n)
       p_reset_line: assert (!lc_rx && !lc_tx && !lc_err && linecfg == 12'd0);
     if (!rst_n)
-      p_reset_crc: assert (crc == 32'd0 && crc_feed == 2'b00 && crc_poly == 32'd0 &&
-                           crc_init == 32'd0 && crc_check == 32'd0);
+      // (the CRC setup has no reset: the host writes it before use)
+      p_reset_crc: assert (crc == 32'd0 && crc_feed == 2'b00 && !crc_sel);
     if (!rst_n)
       p_reset_bitclk: assert (bc_phase == 16'd0 && !bc_pending && bitdiv == 16'd40 &&
                               bitcfg == 4'd0);
@@ -140,18 +157,42 @@
     // ---- Delay: counts down one per running cycle, loaded when an
     //      instruction completes, untouched by a stalled one ------------------
     if (f_live && f_counting)
-      p_delay_counts_down: assert (delay_cnt == f_delay_cnt - 3'd1);
+      p_delay_counts_down: assert (delay_cnt == f_delay_cnt - 4'd1);
     if (f_live && !f_sm_rst && !f_exec && !f_counting)
       p_delay_holds_halted: assert (delay_cnt == f_delay_cnt);
     if (f_live && f_sm_rst)
-      p_sm_rst_clears_delay: assert (delay_cnt == 3'd0);
+      p_sm_rst_clears_delay: assert (delay_cnt == 4'd0);
     if (!rst_n)
-      p_reset_clears_delay: assert (delay_cnt == 3'd0);
+      p_reset_clears_delay: assert (delay_cnt == 4'd0);
+
+    // ---- Random source, timer, matcher -----------------------------------------
+    if (!rst_n)
+      p_reset_aux: assert (lfsr == 16'hACE1 && tmr == 8'd0 && tmr_cnt == 7'd0 &&
+                           mt_idx == 4'd0 && mt_hits == 4'd0 && mt_seen == 4'd0 &&
+                           rand_mask == 8'hFF && jit_mask == 3'd0 && tmr_pre == 3'd0 &&
+                           mt_cfg == 4'd0 && mt_rcfg == 28'd0);
+    // the LFSR never locks up at 0 (a seed of 0 loads 1)
+    if (f_was_reset && rst_n)
+      p_lfsr_nonzero: assert (lfsr != 16'd0);
+    // the timer only counts up, by at most one, and sticks at 255, unless read
+    if (f_live && !f_sm_rst && !f_tmr_read)
+      p_timer_counts_up: assert (tmr == f_tmr || (f_sm_exec && f_tmr != 8'hFF && tmr == f_tmr + 8'd1));
+    // hit flags only gather within a frame
+    if (f_live && !f_sm_rst && !f_mt_frame)
+      p_match_hits_gather: assert ((mt_hits & f_mt_hits) == f_mt_hits);
+    // a trip with IRQ on leaves the flag set; with halt on it stops the state
+    // machine (unless a CTRL came in the same cycle)
+    if (f_live)
+      p_match_sets_irq: assert ((irq & f_mt_irq) == f_mt_irq);
+    if (f_live && f_mt_halt && !f_ctrl)
+      p_match_halts: assert (!running);
 
     if (f_step) begin
       // ---- Delay/side-set ------------------------------------------------------
       // (SET OSR's delay field is its immediate: no delay)
-      p_delay_loaded: assert (delay_cnt == ((f_stall || (f_op == F_SET && f_sel == 3'd7)) ? 3'd0 : f_delay));
+      // (plus jitter, when the instruction completes)
+      p_delay_loaded: assert (delay_cnt == (f_stall ? 4'd0 :
+                              ((f_op == F_SET && f_sel == 3'd7) ? 4'd0 : {1'b0, f_delay}) + {1'b0, f_jit}));
       if (f_side_en && f_stuff_mask[1])
         p_side_set_drives_pin1: assert (pins_out[1] == f_side_val);
       // ---- Progress: everything except JMP/WAIT/PUSH/PULL and writes to PC
@@ -203,10 +244,16 @@
       // ---- Shift registers --------------------------------------------------
       if (f_op == F_OUT)
         p_out_shifts_osr: assert (osr == (f_osr >> f_count));
-      if (f_op == F_IN && f_sel != 3'd4 && f_sel != 3'd5)
+      if (f_op == F_IN)
         p_in_shifts_isr: assert ((isr >> f_count) == (f_isr & (8'hFF >> f_count)));
 
       // ---- JMP PIN0 / PIN1 jump exactly when that (synchronized) pin is high
+      // ---- IN TIMER restarts the timer; MOV FRAME starts a new frame -------
+      if (f_op == F_IN && f_sel == 3'd4)
+        p_timer_restarts: assert (tmr == 8'd0 && tmr_cnt == 7'd0);
+      if (f_op == F_MOV && f_sel == 3'd3)
+        p_frame_restarts: assert (mt_idx == 4'd0 && mt_hits == 4'd0);
+
       if (f_op == F_JMP && f_sel[2:1] == 2'b11)
         p_jmp_pin: assert (pc == (f_sm_in[f_sel[0]] ? f_instr[4:0] : f_next));
 

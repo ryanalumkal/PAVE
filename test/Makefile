@@ -63,9 +63,9 @@ else
 # test and test_scoreboard poke internal signals, so gate level runs only the
 # port-level tests in test_gl and test_spi.
 ifneq ($(GATES),yes)
-COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features,test_blocks
+COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
 else
-COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features,test_blocks
+COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux
 endif
 endif
 

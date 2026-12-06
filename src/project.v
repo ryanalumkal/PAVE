@@ -33,6 +33,7 @@ module tt_um_ryanalumkal (
   wire [15:0] host_imem_wdata;
   wire        host_tx_wr_en, host_rx_rd_en;
   wire  [7:0] host_tx_wdata;
+  wire [15:0] host_exec_word;  // EXEC's instruction, one for all four state machines
   wire  [7:0] pincfg;
   // OWNER: physical pin k is driven by state machine {owner_hi[k], owner_lo[k]}
   wire  [7:0] owner_lo, owner_hi;
@@ -41,6 +42,7 @@ module tt_um_ryanalumkal (
   wire  [7:0] out0, out1, out2, out3, oe0, oe1, oe2, oe3;  // physical pins (rotated)
   wire  [3:0] running, tx_full, tx_drained, rx_full, rx_empty;
   wire  [7:0] rx_rdata0, rx_rdata1, rx_rdata2, rx_rdata3;
+  wire  [7:0] aux_rdata0, aux_rdata1, aux_rdata2, aux_rdata3;
   wire  [3:0] irq_b0, irq_b1;
 
   // Physical pins: uo_out, and the pads of pins 0-3
@@ -114,9 +116,11 @@ module tt_um_ryanalumkal (
     .host_imem_wdata(host_imem_wdata),
     .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
     .host_rx_rd({host_rx_rd_en && rsel == 2'd1, host_rx_rd_en && rsel == 2'd0}),
+    .host_exec_word(host_exec_word),
     .out0(out0), .out1(out1), .oe0(oe0), .oe1(oe1), .irq(irq_b0),
     .running(running[1:0]), .tx_full(tx_full[1:0]), .tx_drained(tx_drained[1:0]),
-    .rx_full(rx_full[1:0]), .rx_empty(rx_empty[1:0]), .rx_rdata0(rx_rdata0), .rx_rdata1(rx_rdata1)
+    .rx_full(rx_full[1:0]), .rx_empty(rx_empty[1:0]), .rx_rdata0(rx_rdata0), .rx_rdata1(rx_rdata1),
+    .aux_rdata0(aux_rdata0), .aux_rdata1(aux_rdata1)
   );
 
   pio_block blk1 (
@@ -127,9 +131,11 @@ module tt_um_ryanalumkal (
     .host_imem_wdata(host_imem_wdata),
     .host_tx_wr(host_tx_wr_en), .host_tx_wdata(host_tx_wdata),
     .host_rx_rd({host_rx_rd_en && rsel == 2'd3, host_rx_rd_en && rsel == 2'd2}),
+    .host_exec_word(host_exec_word),
     .out0(out2), .out1(out3), .oe0(oe2), .oe1(oe3), .irq(irq_b1),
     .running(running[3:2]), .tx_full(tx_full[3:2]), .tx_drained(tx_drained[3:2]),
-    .rx_full(rx_full[3:2]), .rx_empty(rx_empty[3:2]), .rx_rdata0(rx_rdata2), .rx_rdata1(rx_rdata3)
+    .rx_full(rx_full[3:2]), .rx_empty(rx_empty[3:2]), .rx_rdata0(rx_rdata2), .rx_rdata1(rx_rdata3),
+    .aux_rdata0(aux_rdata2), .aux_rdata1(aux_rdata3)
   );
 
   // ui_in  = input pins (WAIT, IN, MOV)
@@ -162,11 +168,14 @@ module tt_um_ryanalumkal (
     .rx_empty  (rx_empty[rsel]),
     .rx_rdata  ((rsel == 2'd0) ? rx_rdata0 : (rsel == 2'd1) ? rx_rdata1 :
                 (rsel == 2'd2) ? rx_rdata2 : rx_rdata3),
+    .aux_rdata ((rsel == 2'd0) ? aux_rdata0 : (rsel == 2'd1) ? aux_rdata1 :
+                (rsel == 2'd2) ? aux_rdata2 : aux_rdata3),
     .imem_we   (host_imem_we),
     .imem_addr (host_imem_addr),
     .imem_wdata(host_imem_wdata),
     .tx_wr_en  (host_tx_wr_en),
     .tx_wdata  (host_tx_wdata),
+    .exec_word (host_exec_word),
     .rx_rd_en  (host_rx_rd_en),
     .sel       (host_sel),
     .irq       ({irq_b1, irq_b0}),
@@ -226,6 +235,7 @@ module pio_block (
   input  wire        host_tx_wr,
   input  wire  [7:0] host_tx_wdata,
   input  wire  [1:0] host_rx_rd,     // READ_RX pops this state machine's RX FIFO
+  input  wire [15:0] host_exec_word, // EXEC's instruction (spi_host_if)
   output wire  [7:0] out0,           // physical pins (rotated by the pin base)
   output wire  [7:0] out1,
   output wire  [7:0] oe0,
@@ -237,7 +247,9 @@ module pio_block (
   output wire  [1:0] rx_full,
   output wire  [1:0] rx_empty,
   output wire  [7:0] rx_rdata0,
-  output wire  [7:0] rx_rdata1
+  output wire  [7:0] rx_rdata1,
+  output wire  [7:0] aux_rdata0,     // AUX readback of each state machine
+  output wire  [7:0] aux_rdata1
 );
 
   wire  [4:0] pc0, pc1;
@@ -332,6 +344,28 @@ module pio_block (
   assign oe0  = rotl(smoe0, base0);
   assign oe1  = rotl(smoe1, base1);
 
+  // CRC setup, shared by the block's two state machines (each keeps its own CRC
+  // register, feed and setup A/B choice). CRC writes from the host go here when
+  // SELECT includes either of them. No reset: the host writes a setup before a
+  // program uses it.
+  localparam [3:0] CMD_CRC = 4'hA;
+  reg  [31:0] crc_poly, crc_init, crc_check;        // setup A, left-aligned
+  reg  [15:0] crc_poly_b, crc_init_b, crc_check_b;  // setup B: the top 16 bits
+  wire        crc_wr = host_data && (host_sel != 2'b00) && (host_op == CMD_CRC) &&
+                       (host_idx < 5'd4);
+  // CRC setup A (arg 0-2): 4 bytes; setup B (arg 4-6): the first 2 of them
+  always @(posedge clk) begin
+    if (crc_wr) case (host_arg[2:0])
+      3'd0: crc_poly  <= {crc_poly[23:0], host_byte};
+      3'd1: crc_init  <= {crc_init[23:0], host_byte};
+      3'd2: crc_check <= {crc_check[23:0], host_byte};
+      3'd4: if (host_idx < 5'd2) crc_poly_b  <= {crc_poly_b[7:0], host_byte};
+      3'd5: if (host_idx < 5'd2) crc_init_b  <= {crc_init_b[7:0], host_byte};
+      3'd6: if (host_idx < 5'd2) crc_check_b <= {crc_check_b[7:0], host_byte};
+      default: ;
+    endcase
+  end
+
   // IRQ flags, shared by the block's state machines: IRQ sets or clears one,
   // WAIT IRQ waits for one. A set wins over a clear in the same cycle.
   always @(posedge clk or negedge rst_n) begin
@@ -347,9 +381,12 @@ module pio_block (
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
     .host_pair(host_pair),
     .host_tx_wr(host_tx_wr && host_sel[0]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd[0]),
+    .host_rx_rd(host_rx_rd[0]), .exec_word(host_exec_word),
+    .crc_poly(crc_poly), .crc_init(crc_init), .crc_check(crc_check),
+    .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
     .running(running[0]), .tx_full(tx_full[0]), .tx_empty(tx_empty0), .tx_drained(tx_drained[0]),
-    .rx_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0)
+    .rx_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0),
+    .aux_rdata(aux_rdata0)
   );
 
   pio_sm #(.BANK_RESET(2'd1)) sm1 (
@@ -360,9 +397,12 @@ module pio_block (
     .host_arg(host_arg), .host_idx(host_idx), .host_byte(host_byte), .host_hi(host_hi),
     .host_pair(host_pair),
     .host_tx_wr(host_tx_wr && host_sel[1]), .host_tx_wdata(host_tx_wdata),
-    .host_rx_rd(host_rx_rd[1]),
+    .host_rx_rd(host_rx_rd[1]), .exec_word(host_exec_word),
+    .crc_poly(crc_poly), .crc_init(crc_init), .crc_check(crc_check),
+    .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
     .running(running[1]), .tx_full(tx_full[1]), .tx_empty(tx_empty1), .tx_drained(tx_drained[1]),
-    .rx_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1)
+    .rx_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1),
+    .aux_rdata(aux_rdata1)
   );
 
   wire _unused_blk = &{tx_empty0, tx_empty1, 1'b0};
@@ -409,13 +449,22 @@ module pio_sm #(
   input  wire        host_tx_wr,
   input  wire  [7:0] host_tx_wdata,
   input  wire        host_rx_rd,
+  input  wire [15:0] exec_word,  // EXEC: the host's instruction (shared, in spi_host_if)
+  // CRC setup, shared by the block's state machines (in pio_block)
+  input  wire [31:0] crc_poly,     // setup A, left-aligned
+  input  wire [31:0] crc_init,
+  input  wire [31:0] crc_check,
+  input  wire [15:0] crc_poly_b,   // setup B: the top 16 bits
+  input  wire [15:0] crc_init_b,
+  input  wire [15:0] crc_check_b,
   output reg         running,
   output wire        tx_full,
   output wire        tx_empty,   // nothing left to PULL
   output wire        tx_drained, // nothing unread or held (TX_EMPTY in the host's STATUS)
   output wire        rx_full,
   output wire        rx_empty,
-  output wire  [7:0] rx_rdata
+  output wire  [7:0] rx_rdata,
+  output wire  [7:0] aux_rdata  // AUX readback: matcher {mt_seen, mt_hits}
 );
 
   reg [7:0] osr;
@@ -433,7 +482,7 @@ module pio_sm #(
 
   // Host registers (see spi_host_if for the commands). running is a level set
   // by CTRL; the SM executes while it is high, or for one cycle on a step pulse.
-  localparam [3:0] CMD_CTRL = 4'h4, CMD_CLKDIV = 4'h6, CMD_BITCLK = 4'h9,
+  localparam [3:0] CMD_CTRL = 4'h4, CMD_CLKDIV = 4'h6, CMD_AUX = 4'h7, CMD_BITCLK = 4'h9,
                    CMD_CRC = 4'hA, CMD_LINECFG = 4'hB, CMD_SMCFG = 4'hC,
                    CMD_EXEC = 4'hF;
   reg         sm_step;
@@ -442,14 +491,22 @@ module pio_sm #(
   reg  [15:0] clkdiv;  // execute one instruction every clkdiv + 1 clocks
   reg  [15:0] bitdiv;  // bit clock period, in quarter state machine cycles
   reg   [3:0] bitcfg;  // {resync enable, resync pin[2:0]}
-  reg  [31:0] crc_poly, crc_init, crc_check;  // CRC setup A, left-aligned
-  reg  [15:0] crc_poly_b, crc_init_b, crc_check_b;  // CRC setup B: the top 16 bits
   reg  [11:0] linecfg;  // line coder setup (LINECFG)
   reg         txn;      // SMCFG[4]: FIFO transactions (SET FIFO)
-  reg  [15:0] exec_word;  // EXEC: an instruction from the host
+  // AUX (0x7s): random source, jitter, timer and matcher setup (see below)
+  reg   [7:0] rand_mask;  // 0x71: IN RAND reads lfsr[7:0] & rand_mask
+  reg   [2:0] jit_mask;   // 0x72: extra delay lfsr[10:8] & jit_mask after each instruction
+  reg   [2:0] tmr_pre;    // 0x73: the timer counts once every 2^tmr_pre cycles
+  reg   [3:0] mt_cfg;     // 0x74: {halt on trip, IRQ on trip, IRQ flag[1:0]}
+  // 0x78-0x7B: rule r's value, mask and {enable, -, trip, chain, pos}, 8 or 7
+  // bits per rule (rule r at bits 8r / 7r)
+  reg  [31:0] mt_val, mt_mask;
+  reg  [27:0] mt_rcfg;  // {enable, trip, chain, pos[3:0]} per rule
+  wire        mt_halt;        // a rule tripped with halt on: stop running
 
   wire hcmd  = host_en && host_cmd;
   wire hdata = host_en && host_data;
+  wire haux  = hdata && (host_op == CMD_AUX);
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       running   <= 1'b0;
@@ -459,22 +516,36 @@ module pio_sm #(
       clkdiv    <= 16'd0;
       bitdiv    <= 16'd40;  // 10 cycles per bit, like the protocol programs
       bitcfg    <= 4'd0;
-      crc_poly  <= 32'd0;
-      crc_init  <= 32'd0;
-      crc_check <= 32'd0;
-      crc_poly_b  <= 16'd0;
-      crc_init_b  <= 16'd0;
-      crc_check_b <= 16'd0;
       linecfg   <= 12'd0;
       home_bank <= BANK_RESET;
       base      <= 3'd0;
       txn       <= 1'b0;
-      exec_word <= 16'd0;
+      rand_mask <= 8'hFF;
+      jit_mask  <= 3'd0;
+      tmr_pre   <= 3'd0;
+      mt_cfg    <= 4'd0;
+      mt_val    <= 32'd0;
+      mt_mask   <= 32'd0;
+      mt_rcfg   <= 28'd0;
     end else begin
       // CTRL strobes are one-shot
       sm_step  <= 1'b0;
       sm_rst   <= 1'b0;
       fifo_clr <= 1'b0;
+      if (mt_halt) running <= 1'b0;  // (a CTRL in the same cycle wins)
+      if (haux && host_idx == 5'd0) case (host_arg)
+        4'd1: rand_mask <= host_byte;
+        4'd2: jit_mask  <= host_byte[2:0];
+        4'd3: tmr_pre   <= host_byte[2:0];
+        4'd4: mt_cfg    <= host_byte[3:0];
+        default: ;
+      endcase
+      if (haux && host_arg[3]) case (host_idx)
+        5'd0: mt_val[8*host_arg[1:0] +: 8]  <= host_byte;
+        5'd1: mt_mask[8*host_arg[1:0] +: 8] <= host_byte;
+        5'd2: mt_rcfg[7*host_arg[1:0] +: 7] <= {host_byte[7], host_byte[5:0]};
+        default: ;
+      endcase
       if (hcmd) case (host_op)
         CMD_CTRL: begin
           running  <= host_arg[0];
@@ -492,23 +563,12 @@ module pio_sm #(
           if (host_idx == 5'd0) linecfg[7:0]  <= host_byte;
           if (host_idx == 5'd1) linecfg[11:8] <= host_byte[3:0];
         end
-        // CRC setup A (arg 0-2): 4 bytes; setup B (arg 4-6): the first 2 of them
-        CMD_CRC: if (host_idx < 5'd4) case (host_arg[2:0])
-          3'd0: crc_poly  <= {crc_poly[23:0], host_byte};
-          3'd1: crc_init  <= {crc_init[23:0], host_byte};
-          3'd2: crc_check <= {crc_check[23:0], host_byte};
-          3'd4: if (host_idx < 5'd2) crc_poly_b  <= {crc_poly_b[7:0], host_byte};
-          3'd5: if (host_idx < 5'd2) crc_init_b  <= {crc_init_b[7:0], host_byte};
-          3'd6: if (host_idx < 5'd2) crc_check_b <= {crc_check_b[7:0], host_byte};
-          default: ;
-        endcase
         CMD_SMCFG: if (host_idx == 5'd0) begin
           base      <= host_byte[2:0];
           home_bank <= host_byte[4:3];
           txn       <= host_byte[5];
         end
-        CMD_EXEC: if (host_pair) exec_word <= {host_hi, host_byte};
-        default: ;
+        default: ;  // CRC: pio_block; EXEC: spi_host_if holds the word; AUX: above
       endcase
     end
   end
@@ -565,6 +625,13 @@ module pio_sm #(
 
   // 16-entry FIFOs: room for a whole low-speed USB packet
   localparam FIFO_AW = 4;
+  // The TX FIFO stores in latches in the ASIC (IMEM_LATCH): its only writer is
+  // the SPI host, which holds tx_wdata for 64+ clocks after each write.
+`ifdef IMEM_LATCH
+  localparam TX_LATCH = 1;
+`else
+  localparam TX_LATCH = 0;
+`endif
 
   // TX FIFO: host (SPI) writes, SM (PULL) reads into OSR
   // RX FIFO: SM (PUSH) writes from ISR, host (SPI) reads
@@ -572,8 +639,8 @@ module pio_sm #(
 
   // Delay counter: while nonzero the SM idles (counting down) instead of
   // fetching. An instruction issues when the SM runs and no delay is pending.
-  reg  [2:0] delay_cnt;
-  wire       issue = (sm_exec || exec_pending) && !sm_rst && (delay_cnt == 3'd0);
+  reg  [3:0] delay_cnt;  // delay (0-7) plus jitter (0-7)
+  wire       issue = (sm_exec || exec_pending) && !sm_rst && (delay_cnt == 4'd0);
   // PC after an instruction that doesn't jump (an EXEC leaves it alone)
   wire [4:0] pc_inc = exec_pending ? pc : pc + 5'd1;
 
@@ -597,7 +664,7 @@ module pio_sm #(
   wire [7:0] rx_wdata = isr;
   wire       rx_rd_en = host_rx_rd;
 
-  fifo #(.DATA_WIDTH(8), .ADDR_WIDTH(FIFO_AW)) tx_fifo (
+  fifo #(.DATA_WIDTH(8), .ADDR_WIDTH(FIFO_AW), .LATCH(TX_LATCH)) tx_fifo (
     .clk     (clk),
     .rst_n   (rst_n),
     .clr     (fifo_clr),
@@ -840,6 +907,121 @@ module pio_sm #(
     end
   end
 
+  // Random source. A 16-bit Galois LFSR (x^16 + x^14 + x^13 + x^11 + 1) that
+  // moves on 8 steps each time a value is drawn: an IN RAND, or an instruction
+  // that completes with jitter on. It doesn't move otherwise, so the k-th draw
+  // after seeding is the same however the program's timing varies (a host
+  // that is slower one run, a bus that answers later): the same seed makes
+  // the same random decisions. AUX 0x70 {hi, lo} seeds it (0 counts as 1; the
+  // reset seed is 0xACE1). A CTRL state machine reset leaves it alone, so a
+  // seed written before a reset still applies.
+  //   IN RAND, n (IN source 5): lfsr[7:0] & rand_mask (AUX 0x71, reset 0xFF).
+  //     With k mask bits set, the value is 0 with probability 2^-k, so
+  //     IN RAND / MOV X, ISR / JMP !X branches that often.
+  //   Jitter: each instruction's delay grows by lfsr[10:8] & jit_mask (AUX
+  //     0x72, reset 0: off), for timing faults.
+  reg  [15:0] lfsr;
+  wire        rand_draw;  // (assigned below, once stall is known)
+  wire        host_seed = haux && (host_arg == 4'd0) && host_pair;
+  wire [15:0] seed      = {host_hi, host_byte};
+  wire  [7:0] rand_val  = lfsr[7:0] & rand_mask;
+  wire  [2:0] jit       = lfsr[10:8] & jit_mask;
+  function [15:0] lfsr_step8(input [15:0] v);
+    integer k;
+    begin
+      lfsr_step8 = v;
+      for (k = 0; k < 8; k = k + 1)
+        lfsr_step8 = {1'b0, lfsr_step8[15:1]} ^ (lfsr_step8[0] ? 16'hB400 : 16'd0);
+    end
+  endfunction
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n)         lfsr <= 16'hACE1;
+    else if (host_seed) lfsr <= (seed == 16'd0) ? 16'd1 : seed;
+    else if (rand_draw) lfsr <= lfsr_step8(lfsr);
+  end
+
+  // Timer. Counts state machine cycles, once every 2^tmr_pre (AUX 0x73), up to
+  // 255 (it sticks there). IN TIMER, n (IN source 4) reads it and restarts it
+  // with its prescaler, so each read gives the time since the last one: with
+  // tmr_pre = 0, two IN TIMERs k cycles apart read k (the count includes the
+  // reading cycle).
+  reg   [7:0] tmr;
+  reg   [6:0] tmr_cnt;  // prescaler: cycles since the last read
+  wire  [6:0] tmr_low   = 7'h7F >> (3'd7 - tmr_pre);  // the prescaler's low tmr_pre bits
+  wire        tmr_tick  = (tmr_cnt & tmr_low) == tmr_low;
+  wire  [7:0] tmr_val   = (tmr == 8'hFF) ? 8'hFF : tmr + {7'd0, tmr_tick && sm_exec};
+  wire        tmr_read  = issue && (opcode == 3'b010) && (src_high == 3'b100);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      tmr     <= 8'd0;
+      tmr_cnt <= 7'd0;
+    end else if (sm_rst || tmr_read) begin
+      tmr     <= 8'd0;
+      tmr_cnt <= 7'd0;
+    end else if (sm_exec) begin
+      tmr     <= tmr_val;
+      tmr_cnt <= tmr_cnt + 7'd1;
+    end
+  end
+
+  // Matcher. Watches every byte the program pushes, at bus speed, whether or
+  // not the RX FIFO has room for it: a PUSH that moves the ISR into the FIFO,
+  // and a non-blocking PUSH dropped because the FIFO is full. (A blocking PUSH
+  // on a full FIFO is seen once, when it completes.) mt_idx is the byte's
+  // position in the frame: MOV FRAME, src (MOV destination 3; src unused)
+  // starts a new frame at position 0 and clears the hit flags.
+  // Four rules, each value, mask and {enable, trip, chain, pos[3:0]} (AUX
+  // 0x78 + r, 3 bytes). Rule r hits a byte when it is enabled, the byte equals
+  // the value in the mask bits, pos is the byte's position (15: any position;
+  // positions stop counting at 15) and, with chain, rule r-1 hit an earlier
+  // byte of this frame (rule 0 ignores chain). A hit sets the rule's hit flag
+  // until the next frame. A hit of a rule with trip set trips the matcher:
+  // with mt_cfg[2], IRQ flag mt_cfg[1:0] is set (another state machine can
+  // WAIT on it and drive a pin, and the host reads it with SELECT); with
+  // mt_cfg[3], the state machine halts, so the bytes around the match stay in
+  // the RX FIFO. Tripped rules are also kept in mt_seen until the host writes
+  // AUX 0x74. Every AUX data byte returns {mt_seen, mt_hits}.
+  reg   [3:0] mt_idx, mt_hits, mt_seen;
+  wire        mt_ev    = issue && (opcode == 3'b100) && !push_pull_dir &&
+                         !(flag_6 && !isr_full) && (!rx_full || !flag_5);
+  wire        mt_frame = issue && (opcode == 3'b101) && (dest == 3'b011);
+  wire  [3:0] mt_hit;   // rules hitting the byte pushed now
+  wire  [3:0] mt_trip;  // ... with trip set
+  wire  [3:0] mt_prev = {mt_hits[2:0], 1'b1};  // rule r-1 hit earlier (rule 0: always)
+  genvar      gm;
+  generate
+    for (gm = 0; gm < 4; gm = gm + 1) begin : rule
+      wire [6:0] rc = mt_rcfg[7*gm +: 7];
+      assign mt_hit[gm]  = mt_ev && rc[6] &&
+                           (((isr ^ mt_val[8*gm +: 8]) & mt_mask[8*gm +: 8]) == 8'd0) &&
+                           ((rc[3:0] == 4'hF) || (rc[3:0] == mt_idx)) &&
+                           (!rc[4] || mt_prev[gm]);
+      assign mt_trip[gm] = mt_hit[gm] && rc[5];
+    end
+  endgenerate
+  wire        mt_tripped = mt_trip != 4'd0;
+  assign      mt_halt    = mt_tripped && mt_cfg[3];
+  wire  [3:0] mt_irq     = (mt_tripped && mt_cfg[2]) ? (4'd1 << mt_cfg[1:0]) : 4'd0;
+  wire        mt_clear   = haux && (host_arg == 4'd4) && (host_idx == 5'd0);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      mt_idx  <= 4'd0;
+      mt_hits <= 4'd0;
+      mt_seen <= 4'd0;
+    end else begin
+      if (sm_rst || mt_frame) begin
+        mt_idx  <= 4'd0;
+        mt_hits <= 4'd0;
+      end else if (mt_ev) begin
+        if (mt_idx != 4'hF) mt_idx <= mt_idx + 4'd1;
+        mt_hits <= mt_hits | mt_hit;
+      end
+      if (mt_clear) mt_seen <= 4'd0;
+      else          mt_seen <= mt_seen | mt_trip;
+    end
+  end
+  assign aux_rdata = {mt_seen, mt_hits};
+
   // WAIT GPIO: stall until pin[index] == polarity. WAIT 1 BIT: stall until a
   // bit clock strobe. WAIT 0 BIT: re-align, no stall. WAIT IRQ: stall until
   // IRQ flag index[1:0] == polarity; WAIT 1 IRQ also clears the flag. Source 3
@@ -862,7 +1044,7 @@ module pio_sm #(
   reg  [6:0] link;
   wire       irq_take = issue && (opcode == 3'b001) && (wait_src == WAIT_IRQ) && wait_pol &&
                         irq[index[1:0]];
-  assign irq_set = (irq_op && !flag_6) ? irq_bit : 4'd0;
+  assign irq_set = ((irq_op && !flag_6) ? irq_bit : 4'd0) | mt_irq;
   assign irq_clr = sm_rst ? 4'hF : ((irq_op && flag_6) || irq_take) ? irq_bit : 4'd0;
 
   // Instructions that stall (re-execute next cycle without advancing). The
@@ -873,6 +1055,10 @@ module pio_sm #(
   wire push_stall = (opcode == 3'b100) && !push_pull_dir && !(flag_6 && !isr_full)
                     && rx_full && flag_5;
   wire stall      = wait_stall || pull_stall || push_stall;
+  // A random draw: IN RAND, or an instruction completing with jitter on (both
+  // in one instruction: one draw, shared)
+  assign rand_draw = issue && (((opcode == 3'b010) && (src_high == 3'b101)) ||
+                               (!stall && (jit_mask != 3'd0)));
 
   //MOV INSTRUCTION
   wire [7:0] mov_src_val =
@@ -946,9 +1132,9 @@ module pio_sm #(
       isr_count <= 0;
       delay_cnt <= 0;
     end else begin
-    if (sm_exec && delay_cnt != 3'd0) begin
+    if (sm_exec && delay_cnt != 4'd0) begin
       // Delay cycles after the previous instruction: count down, hold state
-      delay_cnt <= delay_cnt - 3'd1;
+      delay_cnt <= delay_cnt - 4'd1;
     end else if (issue) begin
       // EXECUTE (halted SM holds all state)
       case (opcode)
@@ -1015,9 +1201,11 @@ module pio_sm #(
             3'b011: begin //NULL (zeros)
               isr <= (isr << in_count) | (0 & in_mask);
             end
-            3'b100: begin //reserved
+            3'b100: begin //TIMER (and restart it)
+              isr <= (isr << in_count) | (tmr_val & in_mask);
             end
-            3'b101: begin //reserved
+            3'b101: begin //RAND
+              isr <= (isr << in_count) | (rand_val & in_mask);
             end
             3'b110: begin //ISR
               isr <= (isr << in_count) | (isr & in_mask);
@@ -1026,14 +1214,11 @@ module pio_sm #(
               isr <= (isr << in_count) | (osr & in_mask);
             end
           endcase
-          // reserved sources do not change the shift count
           // widen the sum so 8+8 does not wrap in 4 bits
-          if (src_high != 3'b100 && src_high != 3'b101) begin
-            if ({1'b0, isr_count} + in_count >= 5'd8)
-              isr_count <= 4'd8;
-            else
-              isr_count <= isr_count + in_count;
-          end
+          if ({1'b0, isr_count} + in_count >= 5'd8)
+            isr_count <= 4'd8;
+          else
+            isr_count <= isr_count + in_count;
           pc <= pc_inc;
         end
 
@@ -1105,7 +1290,7 @@ module pio_sm #(
             3'b010: begin //Y
               y <= mov_result;
             end
-            3'b011: begin //NULL(discard)
+            3'b011: begin //FRAME: the matcher starts a new frame (see above)
             end
             3'b100: begin //exec
             end
@@ -1161,7 +1346,7 @@ module pio_sm #(
       if (side_en)
         pins_out[1] <= side_val;
       if (!stall)
-        delay_cnt <= set_osr ? 3'd0 : delay;
+        delay_cnt <= (set_osr ? 4'd0 : {1'b0, delay}) + {1'b0, jit};
       if (exec_pending && !stall)
         exec_pending <= 1'b0;
     end
@@ -1197,7 +1382,8 @@ endmodule
 // pointers, so the FIFO is an ordinary one.
 module fifo #(
   parameter DATA_WIDTH = 8,
-  parameter ADDR_WIDTH = 2
+  parameter ADDR_WIDTH = 2,
+  parameter LATCH      = 0   // 1: latch storage (data_in held for a cycle after each write)
 ) (
   input wire                  clk,
   input wire                  rst_n,
@@ -1222,8 +1408,6 @@ module fifo #(
 
   reg [ADDR_WIDTH:0] wr_ptr, rd_ptr, rd_mark, wr_mark;
 
-  reg [DATA_WIDTH-1:0] mem [0:DEPTH-1];
-
   wire [ADDR_WIDTH:0] rd_lim = rd_hold ? rd_mark : rd_ptr;  // oldest byte still held
   wire [ADDR_WIDTH:0] wr_lim = wr_hold ? wr_mark : wr_ptr;  // end of what the reader may see
 
@@ -1231,8 +1415,6 @@ module fifo #(
                  (wr_ptr[ADDR_WIDTH-1:0] == rd_lim[ADDR_WIDTH-1:0]);
   assign empty = (rd_ptr == wr_lim);
   assign drained = (rd_lim == wr_ptr);
-
-  assign data_out = mem[rd_ptr[ADDR_WIDTH-1:0]];
 
   wire               do_wr   = wr_en && !full;
   wire               do_rd   = rd_en && !empty;
@@ -1249,10 +1431,39 @@ module fifo #(
     else if (do_rd)     rd_next = rd_ptr + 1'b1;
   end
 
-  always @(posedge clk) begin
-    if (do_wr && !wr_discard)
-      mem[wr_ptr[ADDR_WIDTH-1:0]] <= data_in;
-  end
+  generate
+    if (LATCH) begin : latch_mem
+      // Latches (about half the area of enable flip-flops). Each entry's latch
+      // is open for the clock cycle after its write, gated by its own flip-flop
+      // (one-hot, so no gate can glitch open), and data_in must hold from the
+      // write until that cycle ends. A read of the entry while it is open sees
+      // data_in, the value being stored.
+      reg  [DEPTH-1:0] open_q;
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) open_q <= {DEPTH{1'b0}};
+        else        open_q <= (do_wr && !wr_discard) ?
+                              ({{(DEPTH-1){1'b0}}, 1'b1} << wr_ptr[ADDR_WIDTH-1:0]) :
+                              {DEPTH{1'b0}};
+      end
+      wire [DATA_WIDTH*DEPTH-1:0] words;
+      genvar gl;
+      for (gl = 0; gl < DEPTH; gl = gl + 1) begin : entry
+        reg [DATA_WIDTH-1:0] q;
+        /* verilator lint_off LATCH */
+        always @(*) if (open_q[gl]) q = data_in;
+        /* verilator lint_on LATCH */
+        assign words[DATA_WIDTH*gl +: DATA_WIDTH] = q;
+      end
+      assign data_out = words[DATA_WIDTH*rd_ptr[ADDR_WIDTH-1:0] +: DATA_WIDTH];
+    end else begin : flop_mem
+      reg [DATA_WIDTH-1:0] mem [0:DEPTH-1];
+      always @(posedge clk) begin
+        if (do_wr && !wr_discard)
+          mem[wr_ptr[ADDR_WIDTH-1:0]] <= data_in;
+      end
+      assign data_out = mem[rd_ptr[ADDR_WIDTH-1:0]];
+    end
+  endgenerate
 
   always @ (posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -1291,9 +1502,14 @@ endmodule
 //   0x30  READ_RX*    data bytes out of RX FIFO (0x00 + rx_udf when empty)
 //   0x4c  CTRL*       c[0] running <= c[0], c[1] step, c[2] SM reset, c[3] FIFO flush
 //   0x60  CLKDIV*     {hi, lo}: the SM executes once every {hi, lo} + 1 clocks
+//   0x7s  AUX*        s = 0 random seed {hi, lo}; 1 RAND mask; 2 jitter mask; 3 timer
+//                     prescaler; 4 matcher {halt, IRQ on, IRQ flag[1:0]} (and clear
+//                     mt_seen); 8-B rule s-8: value, mask, {en, -, trip, chain, pos}.
+//                     Each data byte returns {mt_seen, mt_hits} (see pio_sm)
 //   0x80  PINCFG      {pin3, pin2, pin1, pin0} pad modes, 2 bits each (see above)
 //   0xB0  LINECFG*    2 bytes: line coder setup bits 7:0, then 11:8
 //   0xAs  CRC*        4 bytes, MSB first: s = 0 polynomial, 1 start value, 2 check value
+//                     (setup B: s = 4-6, 2 bytes); one setup per block, no reset
 //   0x9p  BITCLK*     p = {resync enable, resync pin}, then optional {hi, lo}: the bit
 //                     clock period in quarter state machine cycles (default 40)
 //   0xC0  SMCFG*      1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
@@ -1302,7 +1518,8 @@ endmodule
 //   0xEm  SELECT      m[k] SM k: the state machines * commands go to; a following
 //                     byte returns the IRQ flags {block 1, block 0}
 //   0xF0  EXEC*       {hi, lo}: the state machine runs this instruction once, next
-//                     (even while halted), without advancing its PC
+//                     (even while halted), without advancing its PC. One EXEC
+//                     register for all four: a pending EXEC runs the latest word
 // Status: {running, tx_full, tx_empty, rx_full, rx_empty, tx_ovf, rx_udf, 1}
 module spi_host_if (
   input  wire        clk,
@@ -1317,11 +1534,13 @@ module spi_host_if (
   input  wire        rx_full,
   input  wire        rx_empty,
   input  wire  [7:0] rx_rdata,
+  input  wire  [7:0] aux_rdata,  // AUX readback of the state machine STATUS reads
   output reg         imem_we,
   output reg   [4:0] imem_addr,
   output reg  [15:0] imem_wdata,
   output reg         tx_wr_en,
-  output reg   [7:0] tx_wdata,
+  output reg   [7:0] tx_wdata,   // held until the next WRITE_TX byte (the TX FIFO's latches need it)
+  output reg  [15:0] exec_word,  // EXEC: the last {hi, lo}, shared by all state machines
   output reg         rx_rd_en,
   output reg   [3:0] sel,
   input  wire  [7:0] irq,
@@ -1346,6 +1565,7 @@ module spi_host_if (
   localparam CMD_CTRL       = 4'h4;
   localparam CMD_WRITE_IMEM_HI = 4'h5;  // WRITE_IMEM starting at 16 + a
   localparam CMD_CLKDIV     = 4'h6;
+  localparam CMD_AUX        = 4'h7;  // random source, jitter, timer, matcher
   localparam CMD_PINCFG     = 4'h8;
   localparam CMD_BITCLK     = 4'h9;  // arg {resync enable, pin}, then {hi, lo} bitdiv
   localparam CMD_OWNER      = 4'hD;
@@ -1384,10 +1604,10 @@ module spi_host_if (
   wire [7:0] rx_byte   = {rx_shift[6:0], mosi_q[1]};
   wire       byte_done = cs_active && sck_rise && (bit_cnt == 3'd7);
 
-  // Commands with {hi, lo} pairs: WRITE_IMEM, BITCLK, CLKDIV
+  // Commands with {hi, lo} pairs: WRITE_IMEM, BITCLK, CLKDIV, EXEC, AUX seed (0x70)
   wire       paired    = (cmd_op == CMD_WRITE_IMEM) || (cmd_op == CMD_WRITE_IMEM_HI) ||
                          (cmd_op == CMD_BITCLK) || (cmd_op == CMD_CLKDIV) ||
-                         (cmd_op == CMD_EXEC);
+                         (cmd_op == CMD_EXEC) || (cmd_op == CMD_AUX && cmd_arg == 4'd0);
   assign host_cmd  = byte_done && !have_cmd;
   assign host_data = byte_done && have_cmd;
   assign host_op   = have_cmd ? cmd_op  : rx_byte[7:4];
@@ -1400,6 +1620,13 @@ module spi_host_if (
                           tx_ovf, rx_udf, 1'b1};
 
   assign miso = cs_active & tx_shift[7];
+
+  // EXEC: one instruction register for all four state machines, written on the
+  // same edge the selected ones take the pair (host_pair), so it is the one
+  // they run. No reset: nothing reads it until an EXEC has written it.
+  always @(posedge clk) begin
+    if (host_data && cmd_op == CMD_EXEC && hi_valid) exec_word <= {hi_byte, rx_byte};
+  end
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -1522,6 +1749,8 @@ module spi_host_if (
               rx_slot_valid <= !rx_empty;
             end else if (have_cmd && cmd_op == CMD_SELECT) begin
               tx_shift <= irq;
+            end else if (have_cmd && cmd_op == CMD_AUX) begin
+              tx_shift <= aux_rdata;
             end else begin
               tx_shift <= 8'h00;
             end

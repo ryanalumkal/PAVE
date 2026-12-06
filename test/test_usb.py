@@ -393,3 +393,48 @@ async def test_usb_chip_to_chip_enumeration(dut):
 
     assert (await host.transaction(U.token(U.PID_IN, 0, 0)))[0] == UP.RES_TIMEOUT
     assert await host.transaction(U.token(U.PID_IN, 0x23, 0)) == (UP.RES_OK, U.handshake(U.PID_NAK))
+
+
+# ---------------------------------------------------------------------------
+# Fault injection
+# ---------------------------------------------------------------------------
+
+
+async def lossy_run(host, dev, packets):
+    """Set up the host chip (lossy ACKs: half dropped) and the device chip, then
+    arm each packet and read it with INs until the device sees an ACK. Returns
+    how many INs each packet took."""
+    await dev.setup()
+    await host.setup()
+    tries = []
+    for pkt in packets:
+        await dev.arm(U.data(U.PID_DATA1, pkt))
+        for n in range(1, 12):
+            res, reply = await host.transaction(U.token(U.PID_IN, 0, 0))
+            # every try gets the packet: a dropped ACK makes the device resend it
+            assert res == UP.RES_OK and U.check(reply) == (U.PID_DATA1, pkt), (n, res, reply)
+            if await dev.in_done():
+                break
+        else:
+            raise AssertionError("the device never heard an ACK")
+        tries.append(n)
+    # NAK once nothing is armed: the device is back in step
+    assert await host.transaction(U.token(U.PID_IN, 0, 0)) == (UP.RES_OK, U.handshake(U.PID_NAK))
+    return tries
+
+
+@cocotb.test()
+async def test_usb_lossy_host_ack(dut):
+    """Fault injection: the host chip drops ACKs at random (IN RAND in its
+    program, 1 in 2). The device chip resends each reply until one gets
+    through. The same seed drops the same ACKs, even though this second run's
+    SPI traffic is timed differently."""
+    packets = [[i, i + 1, i + 2] for i in range(0, 24, 3)]
+    host, dev, line = await setup(dut, A_ON | B_ON)
+    host = Chip(host.spi, UP.Host(CLK_HZ, ack_loss=1, seed=0x5EED))
+    tries = await lossy_run(host, dev, packets)
+    cocotb.log.info("INs per packet: %s", tries)
+    assert max(tries) > 1, "no ACK was dropped"
+    assert min(tries) == 1, "every ACK was dropped at least once"
+    await ClockCycles(dut.clk, 123)  # shift the timing of everything that follows
+    assert await lossy_run(host, dev, packets) == tries, "same seed, different drops"

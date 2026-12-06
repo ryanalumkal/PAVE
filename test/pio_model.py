@@ -14,11 +14,11 @@ OP_NAMES = ["JMP", "WAIT", "IN", "OUT", "PUSH", "MOV", "IRQ", "SET"]
 UNIMPLEMENTED_OPS = ()
 
 JMP_CONDS = ["", "!X", "X--", "!Y", "Y--", "X!=Y", "PIN0", "PIN1"]
-IN_SRCS = ["PINS", "X", "Y", "NULL", "RSVD4", "RSVD5", "ISR", "OSR"]
+IN_SRCS = ["PINS", "X", "Y", "NULL", "TIMER", "RAND", "ISR", "OSR"]
 OUT_DESTS = ["PINS", "X", "Y", "NULL", "PINDIRS", "PC", "ISR", "EXEC"]
 SET_DESTS = ["PINS", "X", "Y", "CRC", "PINDIRS", "LINE", "FIFO", "OSR"]
 MOV_SRCS = ["PINS", "X", "Y", "NULL", "CRC_OK", "CRC", "ISR", "OSR"]
-MOV_DESTS = ["PINS", "X", "Y", "RSVD3", "EXEC", "PC", "ISR", "OSR"]
+MOV_DESTS = ["PINS", "X", "Y", "FRAME", "EXEC", "PC", "ISR", "OSR"]
 MOV_OPS = ["", "~", "::", "?"]  # ? = status bit (STATUS_SRCS)
 STATUS_SRCS = ["IRQ0", "IRQ1", "IRQ2", "IRQ3", "TXEMPTY", "RXFULL", "OSREMPTY", "ISR==OSR"]
 
@@ -47,7 +47,27 @@ DEVIATIONS = [
     "PINDIRS[7:4] have no effect",
     "Output pins reset to 0xFF (idle high), not 0",
     "Input pins pass through a 2-flop synchronizer, so the SM sees them 2 cycles late",
+    "IN sources 4/5 are TIMER (read and restart) and RAND (LFSR & mask); RP2040: reserved",
+    "MOV destination 3 is FRAME: the matcher starts a new frame (RP2040: reserved)",
+    "Each instruction's delay can grow by LFSR jitter (AUX jitter mask), up to 14 cycles",
+    "The LFSR moves 8 steps per draw (IN RAND, or an instruction completing with jitter on), "
+    "not per cycle, so the k-th draw after seeding doesn't depend on timing",
+    "The matcher checks every pushed byte against 4 rules and can set an IRQ flag or halt",
 ]
+
+LFSR_RESET = 0xACE1
+LFSR_TAPS = 0xB400  # x^16 + x^14 + x^13 + x^11 + 1, Galois, shifting right
+
+
+def lfsr_next(v):
+    return (v >> 1) ^ (LFSR_TAPS if v & 1 else 0)
+
+
+def lfsr_draw(v):
+    """The LFSR after a random draw: 8 steps."""
+    for _ in range(8):
+        v = lfsr_next(v)
+    return v
 
 PINS_RESET = 0xFF
 SYNC_STAGES = 2
@@ -271,6 +291,13 @@ class PioState:
     bank: int = 0
     crc_sel: int = 0
     link: int = 0   # CALL's return address, {bank, pc}
+    # Random source, timer, matcher
+    lfsr: int = LFSR_RESET
+    tmr: int = 0
+    tmr_cnt: int = 0
+    mt_idx: int = 0
+    mt_hits: int = 0
+    mt_seen: int = 0
 
     def diff(self, other):
         return [
@@ -297,6 +324,16 @@ class PioModel:
     crc_init_b: int = 0
     crc_check_b: int = 0
     txn: int = 0         # SMCFG[4]: FIFO transactions
+    # AUX setup (host registers): random mask, jitter mask, timer prescaler,
+    # matcher {halt, IRQ on, IRQ flag} and the rules, packed as in the RTL
+    rand_mask: int = 0xFF
+    jit_mask: int = 0
+    tmr_pre: int = 0
+    mt_cfg: int = 0
+    mt_val: int = 0    # rule r: bits 8r+7:8r
+    mt_mask: int = 0
+    mt_rcfg: int = 0   # rule r: bits 7r+6:7r = {enable, trip, chain, pos[3:0]}
+    running: bool = True
     state: PioState = field(default_factory=PioState)
     imem: list = field(default_factory=list)  # all four banks: 4 * imem_depth words
     coverage: Counter = field(default_factory=Counter)
@@ -311,6 +348,7 @@ class PioModel:
 
     def reset(self):
         self.state = PioState()
+        self.running = True
         self.sync = [SYNC_RESET] * SYNC_STAGES
         self.tx_fifo.clear()
         self.rx_fifo.clear()
@@ -495,6 +533,17 @@ class PioModel:
         self.sync = [(ui_in & 0xFF, pads & 0xF)] + self.sync[:-1]
         ui_in = pins_in(s, synced_ui, synced_pads, self.pincfg)
         instr = self.current_instr()
+        if not self.running:  # halted: nothing runs, nothing counts
+            return instr
+        # random source and timer: the instruction sees this cycle's values
+        low = 0x7F >> (7 - self.tmr_pre)
+        tick = (s.tmr_cnt & low) == low
+        self._tmr_val = 0xFF if s.tmr == 0xFF else s.tmr + tick
+        self._tmr_read = False
+        self._rand = s.lfsr & self.rand_mask & 0xFF
+        self._jit = (s.lfsr >> 8) & self.jit_mask & 7
+        self._halt = False
+        self._draw = False
         post = self._pre_cycle(instr, ui_in)
         try:
             return self._execute(instr, ui_in)
@@ -502,6 +551,44 @@ class PioModel:
             post()
             self.tx_fifo.settle(rd_hold=self.txn, wr_hold=False)
             self.rx_fifo.settle(rd_hold=False, wr_hold=self.txn)
+            if self._draw:
+                s.lfsr = lfsr_draw(s.lfsr)
+            if self._tmr_read:
+                s.tmr = s.tmr_cnt = 0
+            else:
+                s.tmr, s.tmr_cnt = self._tmr_val, (s.tmr_cnt + 1) & 0x7F
+            if self._halt:
+                self.running = False
+
+    def _rule(self, r):
+        """Rule r: (value, mask, enable, trip, chain, pos)."""
+        rc = self.mt_rcfg >> (7 * r) & 0x7F
+        return (self.mt_val >> (8 * r) & 0xFF, self.mt_mask >> (8 * r) & 0xFF,
+                rc >> 6 & 1, rc >> 5 & 1, rc >> 4 & 1, rc & 0xF)
+
+    def _match(self, byte):
+        """The matcher sees a pushed byte: hit flags, position, trip actions."""
+        s = self.state
+        hit = trip = 0
+        for r in range(4):
+            value, mask, en, tr, chain, pos = self._rule(r)
+            prev = 1 if r == 0 else s.mt_hits >> (r - 1) & 1
+            if en and (byte ^ value) & mask == 0 and pos in (15, s.mt_idx) and (not chain or prev):
+                hit |= 1 << r
+                trip |= tr << r
+                self.coverage[("MATCH", "hit")] += 1
+                if chain and r:
+                    self.coverage[("MATCH", "chain")] += 1
+        s.mt_hits |= hit
+        s.mt_seen |= trip
+        s.mt_idx = min(15, s.mt_idx + 1)
+        if trip:
+            self.coverage[("MATCH", "trip")] += 1
+            if self.mt_cfg & 4:
+                s.irq |= 1 << (self.mt_cfg & 3)
+            if self.mt_cfg & 8:
+                self._halt = True
+                self.coverage[("MATCH", "halt")] += 1
 
     def _execute(self, instr, ui_in):
         s = self.state
@@ -560,12 +647,18 @@ class PioModel:
 
         elif op == OP_IN:
             in_pins = self._in_pins(ui_in)
-            src = {0: in_pins, 1: s.x, 2: s.y, 3: 0, 6: s.isr, 7: s.osr}.get(sel)
+            src = {0: in_pins, 1: s.x, 2: s.y, 3: 0, 4: self._tmr_val, 5: self._rand,
+                   6: s.isr, 7: s.osr}[sel]
             if sel == 0 and s.crc_feed & 2:  # highest of the n bits first
                 self._crc_feed([(in_pins & mask) >> i & 1 for i in reversed(range(count))])
-            if src is not None:
-                s.isr = ((s.isr << count) | (src & mask)) & 0xFF
-                s.isr_count = min(8, s.isr_count + count)
+            if sel == 5:
+                self._draw = True
+            if sel == 4:  # TIMER: read and restart
+                self._tmr_read = True
+                if self._tmr_val == 0xFF:
+                    self.coverage[("TIMER", "saturated")] += 1
+            s.isr = ((s.isr << count) | (src & mask)) & 0xFF
+            s.isr_count = min(8, s.isr_count + count)
             self.coverage[("IN", IN_SRCS[sel])] += 1
             self.coverage[("IN_COUNT", count)] += 1
             s.pc = next_pc
@@ -616,6 +709,9 @@ class PioModel:
                     s.pc = next_pc
                     self.coverage[("PULL", "ok")] += 1
             else:
+                # the matcher sees every byte pushed, or dropped by a non-blocking PUSH
+                if not (flag_6 and s.isr_count != 8) and (not self.rx_full or not blk):
+                    self._match(s.isr)
                 if flag_6 and s.isr_count != 8:
                     s.pc = next_pc
                     self.coverage[("PUSH", "IfF_skip")] += 1
@@ -661,6 +757,8 @@ class PioModel:
                 s.x = result
             elif sel == 2:
                 s.y = result
+            elif sel == 3:  # FRAME: the matcher starts a new frame
+                s.mt_idx = s.mt_hits = 0
             elif sel == 6:
                 s.isr = result
             elif sel == 7:
@@ -730,7 +828,11 @@ class PioModel:
             s.pins_out = (s.pins_out & ~0x02 & 0xFF) | (((field >> 3) & 1) << 1)
             self.coverage[("SIDE", (field >> 3) & 1)] += 1
         if not stalled:
-            s.delay_cnt = 0 if (op == OP_SET and sel == 7) else field & 7
+            s.delay_cnt = (0 if (op == OP_SET and sel == 7) else field & 7) + self._jit
+            if self.jit_mask:
+                self._draw = True
+            if self._jit:
+                self.coverage[("JITTER", "added")] += 1
         return instr
 
 
@@ -756,6 +858,7 @@ def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov
     goals |= {("MOV_OP", o or "NONE") for o in MOV_OPS}
     goals |= {("STATUS", src) for src in STATUS_SRCS}
     goals |= {("SIDE", v) for v in (0, 1)} | {("DELAY", "wait")}
+    goals |= {("MATCH", o) for o in ("hit", "chain", "trip", "halt")} | {("JITTER", "added")}
     if include_unimplemented:
         goals |= {("UNIMPL", OP_NAMES[op]) for op in UNIMPLEMENTED_OPS}
     return goals

@@ -17,6 +17,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge, Timer
 
 from pio_model import (
+    OP_PUSH,
     IN_SRCS,
     MOV_DESTS,
     MOV_OPS,
@@ -85,6 +86,12 @@ def dut_state(dut):
         bank=_int(s.bank),
         crc_sel=_int(s.crc_sel),
         link=_int(s.link),
+        lfsr=_int(s.lfsr),
+        tmr=_int(s.tmr),
+        tmr_cnt=_int(s.tmr_cnt),
+        mt_idx=_int(s.mt_idx),
+        mt_hits=_int(s.mt_hits),
+        mt_seen=_int(s.mt_seen),
         **{f: _int(getattr(s, f)) for f in (
             "lc_rx", "lc_tx", "lc_tx_lvl", "lc_tx_last", "lc_rx_prev", "lc_rx_last",
             "lc_rx_bit", "lc_err", "lc_tx_run", "lc_rx_run")},
@@ -113,6 +120,8 @@ class Scoreboard:
 
         problems = [f"{name}: model={exp:#04x} dut={act if act is None else hex(act)}"
                     for name, exp, act in expected.diff(got)]
+        if _int(sm(self.dut).running) != int(self.model.running):
+            problems.append(f"running: model={int(self.model.running)} dut={_int(sm(self.dut).running)}")
         expected_oe = UIO_OE_HOST | (0x80 if od_drive(expected) else 0)
         if int(self.dut.uio_oe.value) != expected_oe:
             problems.append(f"uio_oe: model={expected_oe:#04x} dut={int(self.dut.uio_oe.value):#04x}")
@@ -186,13 +195,14 @@ async def release_reset(dut, model, rng, randomize_state):
 def randomize_host_regs(dut, model, rng):
     """Random CRC, line coder and bit clock setup (host registers), in the DUT and
     the model alike, so SET CRC / SET LINE / WAIT BIT and IN / OUT PINS exercise them."""
+    blk = dut.user_project.blk0  # the CRC setup is the block's, shared by its state machines
     for name in ("crc_poly", "crc_init", "crc_check"):
         value = rng.getrandbits(32)
-        getattr(sm(dut), name).value = value
+        getattr(blk, name).value = value
         setattr(model, name, value)
     for name in ("crc_poly_b", "crc_init_b", "crc_check_b"):
         value = rng.getrandbits(16)
-        getattr(sm(dut), name).value = value
+        getattr(blk, name).value = value
         setattr(model, name, value)
     # Random line coder setup, with short bits and runs so stuffing happens often
     linecfg = rng.getrandbits(12)
@@ -209,6 +219,45 @@ def randomize_host_regs(dut, model, rng):
     txn = rng.getrandbits(1)
     sm(dut).txn.value = txn
     model.txn = txn
+    randomize_aux(dut, model, rng)
+
+
+def randomize_aux(dut, model, rng):
+    """Random seed, RAND mask, jitter, timer prescaler and matcher rules. The
+    rules use loose masks and positions so they hit often, and chain and trip
+    often; the matcher halts now and then (resume_if_halted restarts it)."""
+    lfsr = rng.getrandbits(16) or 1
+    sm(dut).lfsr.value = lfsr
+    model.state.lfsr = lfsr
+    mt_val = mt_mask = mt_rcfg = 0
+    for r in range(4):
+        value = interesting_byte(rng)
+        mask = rng.choice([0x00, 0x00, 0xFF, 0x0F, 0x80, rng.getrandbits(8)])
+        pos = rng.choice([15, 15, 0, 1, 2, rng.getrandbits(4)])
+        rc = (int(rng.random() < 0.85) << 6) | (rng.getrandbits(1) << 5) | (rng.getrandbits(1) << 4) | pos
+        mt_val |= value << (8 * r)
+        mt_mask |= mask << (8 * r)
+        mt_rcfg |= rc << (7 * r)
+    regs = {
+        "rand_mask": rng.choice([0xFF, 0x01, 0x03, rng.getrandbits(8)]),
+        "jit_mask": rng.choice([0, 0, 0, rng.randint(1, 7)]),
+        "tmr_pre": rng.choice([0, 0, 1, 2, rng.randrange(8)]),
+        "mt_cfg": (int(rng.random() < 0.15) << 3) | rng.getrandbits(3),
+        "mt_val": mt_val,
+        "mt_mask": mt_mask,
+        "mt_rcfg": mt_rcfg,
+    }
+    for name, value in regs.items():
+        getattr(sm(dut), name).value = value
+        setattr(model, name, value)
+
+
+def resume_if_halted(dut, model):
+    """A matcher trip with halt on stops the state machine (checked by the
+    scoreboard); start it again, as the host would with CTRL."""
+    if not model.running:
+        sm(dut).running.value = 1
+        model.running = True
 
 
 async def clock_and_check(dut, model, sb, ui_in, uio7=None):
@@ -234,8 +283,8 @@ async def clock_and_check(dut, model, sb, ui_in, uio7=None):
 
 def random_instr(rng, n):
     op = rng.choices(
-        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET, OP_IRQ],
-        weights=[3, 2, 3, 3, 3, 3, 2],
+        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET, OP_IRQ, OP_PUSH],
+        weights=[3, 2, 3, 3, 3, 3, 2, 2],
     )[0]
     # Mostly short or no delays so programs still make progress in 64 cycles
     delay = ds(rng.choice([0, 0, 0, 1, rng.randrange(8)]), rng.choice([None, None, 0, 1]))
@@ -256,6 +305,8 @@ def random_instr(rng, n):
             return encode_mov(2, 1, 0, delay)
         dest = rng.choice([d for d in range(8) if MOV_DESTS[d] != "PC"])
         return encode_mov(dest, rng.randrange(8), rng.randrange(4), delay)
+    if op == OP_PUSH:  # non-blocking (the RX FIFO is never read here), IfFull sometimes
+        return encode(OP_PUSH, rng.choice([0, 0, 2]), 0, delay)
     if op == OP_IRQ:
         if rng.random() < 0.3:  # CALL / RET (bit 7 set)
             return encode(OP_IRQ, 0b100 | (rng.getrandbits(1) << 1), rng.randrange(n), delay)
@@ -303,6 +354,7 @@ async def test_random_programs(dut):
         for cyc in range(64):
             if cyc:
                 await FallingEdge(dut.clk)
+                resume_if_halted(dut, model)
                 if rng.random() < 0.15:
                     deposit(dut, model, "osr", interesting_byte(rng))  # stand-in for PULL
             await clock_and_check(dut, model, sb, rng.getrandbits(8))
@@ -346,6 +398,7 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
     for cyc in range(cycles):
         if cyc:
             await FallingEdge(dut.clk)
+            resume_if_halted(dut, model)
             for name in STATE_REGS:
                 if rng.random() < refill_p:
                     deposit(dut, model, name, interesting_byte(rng))

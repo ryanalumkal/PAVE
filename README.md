@@ -48,10 +48,13 @@ flowchart TD
     S3 <--> G
     B0 <-.-> E[Global events, barrier and byte channels]
     B1 <-.-> E
+    I --> DM[Shared 2 KiB data memory]
+    B0 <-.-> DM
+    B1 <-.-> DM
     G <-->|Digital protocol signals| D[External device or bus]
 ```
 
-*Overview of the development architecture. The global event bus and inter-machine byte channels are additions in the improvements branch.*
+*Overview of the development architecture. The global event bus, inter-machine byte channels and shared data memory are additions in the improvements branch.*
 
 Each state machine has a compact 16-bit instruction set, 8-bit scratch and shift registers, separate transmit and receive FIFOs, programmable delays and side-set, and control over digital pins. Protocol programs can use configurable CRCs, fractional bit timing and edge resynchronization, line coding and bit stuffing, transactional FIFOs, pattern matching and seeded random generation.
 
@@ -61,10 +64,12 @@ Each state machine has a compact 16-bit instruction set, 8-bit scratch and shift
 | Instruction width | 16 bits | 16 bits |
 | Instruction storage | 2 × 128 words (512 bytes total, latch-based ASIC memory) | 2 × 256 words (1 KiB total, dual-port IHP SRAM) |
 | Data FIFOs | 16-byte TX and RX per SM | 16-byte TX and RX per SM |
+| Data memory | None | 2 KiB shared single-port IHP SRAM: per-SM RX/TX ring buffers behind PUSH/PULL, LOAD/STORE and host access |
 | Host interface | SPI | SPI, per-SM EXEC handshake |
 | CRC datapath | Configurable CRC | Area-optimized serial CRC, configurable up to 32 bits |
 | Coordination | Block-local IRQs | Global event flags, synchronization barrier and four byte channels |
 | Arithmetic | Compact PIO operations | 8-bit ALU and conditional skip |
+| Extension instructions | None | WAIT with timeout, WAIT EDGE, WAIT ANY, 16-bit timer capture, MATCH, PEEK and hardware WRAP loops |
 | Pin control | Configurable GPIO ownership | Additional input mapping and side-set selection |
 
 See the [baseline datasheet](docs/info.md) and [development datasheet](../../blob/improvements/docs/info.md) for the exact ISA, register map, pinout, timing and program examples. The branch checked out determines which features are available.
@@ -114,7 +119,7 @@ flowchart LR
 
 This is a **proposed workload**, not an already demonstrated four-engine validation campaign. Signal ownership and electrical constraints must be respected; fault generation is performed through legal, explicitly configured test interfaces rather than conflicting output drivers.
 
-Planned demonstrations include seeded malformed frames, timing-tolerance characterization, transaction recovery, independent monitoring, and replay of minimized failing scenarios. Shared trace capture, larger data buffering and timeout instrumentation are candidates for future silicon revisions, subject to area and timing constraints.
+Planned demonstrations include seeded malformed frames, timing-tolerance characterization, transaction recovery, independent monitoring, and replay of minimized failing scenarios. The development branch adds larger data buffering (shared 2 KiB data memory) and stall timeouts; shared trace capture remains a candidate for future silicon revisions, subject to area and timing constraints.
 
 ## Verification and hardware validation
 
@@ -210,7 +215,7 @@ See [FPGA setup and wiring](fpga/de1soc/README.md) for prerequisites, clock cont
 
 ### ASIC physical design
 
-The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow; the target frequency is **not** a claim of all-corner timing closure.
+The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow. The latest local harden of the development branch (three IHP SRAM macros, about 65% utilization) passes LVS and DRC and meets timing at the typical corner (+3.1 ns slack) but not at the slow corner (-5.1 ns); the target frequency is **not** a claim of all-corner timing closure.
 
 Before submission, the project must verify the required competition shuttle/PDK flow, SRAM macro integration, timing across relevant corners, DRC/LVS, Tiny Tapeout precheck and gate-level regressions. See [Actions](../../actions) and the branch-specific configuration for current evidence.
 
@@ -232,7 +237,8 @@ Before submission, the project must verify the required competition shuttle/PDK 
 - [ ] Automate repeatable RTL and FPGA validation campaigns.
 - [ ] Demonstrate coordinated traffic generation, fault injection, monitoring and checking.
 - [ ] Evaluate external agent-assisted verification against non-AI baselines.
-- [ ] Investigate trace capture, timeout instrumentation and larger data buffering within the area and timing budget.
+- [x] Add timeout instrumentation and larger data buffering (development branch).
+- [ ] Investigate trace capture within the area and timing budget.
 - [ ] Document protocol scope, measured results, reproducible regressions, AI usage and known limitations in the competition write-up.
 
 ## License and acknowledgements

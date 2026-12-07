@@ -60,11 +60,17 @@ def poke_imem(dut, addr, word):
     synchronously, so a word a port is showing (the one SM0 runs now) is also
     updated in that port's output register."""
     f = dut.user_project.blk0.imem
-    f.mem[addr].value = word
+    try:
+        mem, qA, qB = f.mem, f.qA, f.qB  # behavioural dual-port RAM
+    except AttributeError:
+        # IMEM_SRAM: the IHP macro model's array and port output registers
+        core = f.sram.i_SRAM_2P_behavioral_bm_bist
+        mem, qA, qB = core.mem_arr, core.dr_a_r, core.dr_b_r
+    mem[addr].value = word
     if _int(f.sa0) == addr:
-        f.qA.value = word
+        qA.value = word
     if _int(f.sa1) == addr:
-        f.qB.value = word
+        qB.value = word
 
 
 def _int(handle):
@@ -124,11 +130,19 @@ def init_dmem(dut, rng):
     """Random data memory contents, in the DUT and in a Dmem the models of this
     test share (the memory keeps its contents through reset, like the RTL)."""
     dmem = Dmem()
-    mem = dut.user_project.data_mem.mem
     for a in range(DMEM_SIZE):
-        v = rng.getrandbits(8)
-        mem[a].value = v
-        dmem.mem[a] = v
+        dmem.mem[a] = rng.getrandbits(8)
+    dm = dut.user_project.data_mem
+    try:
+        mem = dm.mem  # behavioural byte array
+    except AttributeError:
+        # DMEM_SRAM: the IHP macro model's 1024 x 16 words, odd bytes in the high lane
+        words = dm.sram.i_SRAM_1P_behavioral_bm_bist.memory
+        for w in range(DMEM_SIZE // 2):
+            words[w].value = dmem.mem[2 * w] | (dmem.mem[2 * w + 1] << 8)
+    else:
+        for a in range(DMEM_SIZE):
+            mem[a].value = dmem.mem[a]
     return dmem
 
 

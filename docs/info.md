@@ -530,8 +530,8 @@ program can capture into, or play out of, a 2 KB buffer unchanged:
 - TX, stop mode: empty after `len` bytes. Ring mode: plays them round and round (a pattern generator). The
   buffer reads the next byte ahead, so a `PULL` usually takes it without waiting (back-to-back `PULL`s wait
   a cycle or two for the next one). Write the data before TXBUF.
-- Each buffer keeps a mark, as the FIFOs do with transactions on, and `SET FIFO` acts on it always: RX commit
-  / discard, TX commit / rewind / flush (resend a frame from the buffer without the host).
+- Each buffer keeps a mark, as the FIFOs do with transactions on, and `SET FIFO` acts on it always: RX
+  commit / discard, TX commit / rewind / flush (resend a frame from the buffer without the host).
 
 DMASTAT (`0xC6`, `cmd_dma_status()`, decoded by `dma_status()`) returns 8 bytes: `{rx_wrapped, T, 0, 0,
 rx_count[11:8]}`, `rx_count[7:0]`, the RX mark, the TX count, the TX mark (each `{0000, [11:8]}`, `[7:0]`).

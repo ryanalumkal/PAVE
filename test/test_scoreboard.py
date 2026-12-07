@@ -404,8 +404,9 @@ def random_instr(rng, n):
     return encode(OP_SET, rng.randrange(8), rng.getrandbits(5), delay)
 
 
-def random_program(rng, depth):
-    n = rng.randint(2, depth)
+def random_program(rng, depth, lead=()):
+    """A random program; `lead` (if any) replaces its first words, so they run first."""
+    n = rng.randint(max(2, len(lead) + 1), depth)
     body = [random_instr(rng, n) for _ in range(n - 1)]
     if n >= 5 and rng.random() < 0.5:
         # snippets for goals random code rarely reaches
@@ -415,9 +416,9 @@ def random_program(rng, depth):
             [encode(OP_IRQ, 0, f, 0), encode(OP_WAIT, 0b100 | 2, f, 0), encode_mov(1, f, 3, 0)],
             # MOV Y, X; JMP X!=Y (not taken)
             [encode_mov(2, 1, 0, 0), encode(OP_JMP, 5, rng.randrange(n), 0)],
-            # an ALU operation, then SKIP on its flags
+            # an ALU operation, then SKIP on its flags (or ALWAYS / NEVER)
             [encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), 0),
-             encode(OP_IRQ, 0b111, rng.randrange(6), 0)],
+             encode(OP_IRQ, 0b111, rng.randrange(8), 0)],
             # the CRC takes OUT PINS bits; an 8-bit OUT queues 7, so MOV X, CRC holds
             [encode(OP_SET, 3, 0b00011, 0), encode(OP_OUT, 0, 8, 0), encode_mov(1, 5, 0, 0)],
             # STORE then LOAD the same byte (the write buffer drains first)
@@ -438,6 +439,7 @@ def random_program(rng, depth):
         ])
         i = rng.randrange(n - len(snippet))
         body[i:i + len(snippet)] = snippet
+    body[:len(lead)] = lead
     return body + [encode(OP_JMP, 0, rng.randrange(n))]
 
 
@@ -452,7 +454,13 @@ async def test_random_programs(dut):
     dmem = init_dmem(dut, rng)
 
     for i in range(n_programs):
-        program = random_program(rng, depth)
+        # every SKIP condition, from the start of a few programs: random code
+        # alone reaches some of them too rarely to count on
+        lead = ()
+        if i < 32:
+            lead = (encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), 0),
+                    encode(OP_IRQ, 0b111, i % 8, 0))
+        program = random_program(rng, depth, lead)
         model = PioModel(imem_depth=depth, dmem=dmem)
         model.load(program)
         await reset_and_load(dut, program, depth)
@@ -547,6 +555,14 @@ def random_words(rng):
         elif r < 5 / 16:  # an ALU operation, then SKIP on its flags
             yield encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), rng.getrandbits(5))
             yield encode(OP_IRQ, 0b111, rng.randrange(8), rng.getrandbits(5))
+        elif r < 6 / 16:  # the CRC takes OUT PINS bits; MOV X, CRC right after holds
+            yield encode(OP_SET, 3, 0b00011, 0)
+            yield encode(OP_OUT, 0, 8, 0)
+            yield encode_mov(1, 5, 0, 0)
+        elif r < 7 / 16:  # SET X / Y, 0; then JMP !X / !Y is taken
+            reg = rng.choice([1, 2])
+            yield encode(OP_SET, reg, 0, 0)
+            yield encode(OP_JMP, 2 * reg - 1, rng.getrandbits(5), 0)
         else:
             yield rng.getrandbits(16)
 

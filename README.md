@@ -131,13 +131,13 @@ PAVE uses multiple complementary verification methods:
 - FPGA validation through JTAG and an independent microcontroller endpoint.
 - Tiny Tapeout synthesis, physical design and gate-level tests.
 
-### AVEN — Agentic Verification and Evaluation Network (in development)
+### AI-driven verification and testing (in development)
 
-AVEN is a standalone, provider-independent framework for AI-assisted hardware verification, FPGA-based validation and eventual post-silicon characterization. PAVE is its first hardware target. The goal is to investigate whether agentic AI can improve the discovery of hardware defects and coverage gaps while preserving independent, reproducible evidence.
+PAVE is also a target for AI-driven hardware verification, testing, FPGA-based validation and eventual post-silicon characterization. The goal is to investigate whether AI can improve the discovery of hardware defects and coverage gaps while preserving independent, reproducible evidence.
 
 ```mermaid
 flowchart TD
-    S[Specifications, RTL and existing tests] --> A[AVEN: agentic analysis and experiment planning]
+    S[Specifications, RTL and existing tests] --> A[AI-driven analysis and experiment planning]
     A --> T[Targeted tests, assertions and scenarios]
     T --> R[RTL simulation, formal verification and coverage]
     T --> H[DE1-SoC and ESP32 hardware validation]
@@ -148,15 +148,15 @@ flowchart TD
     D --> P[Reproducible regression tests and findings]
 ```
 
-AVEN's proposed workflow coordinates multiple coding agents to interpret specifications, investigate RTL corner cases, generate targeted stimulus and assertions, and select experiments based on coverage and observed behavior. Conventional verification tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements determine their outcomes. The AI guides the investigation rather than acting as the correctness oracle.
+In this workflow, AI interprets specifications, investigates RTL corner cases, generates targeted stimulus and assertions, and selects experiments based on coverage and observed behavior. Conventional verification tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements determine their outcomes. The AI guides the investigation rather than acting as the correctness oracle.
 
-For physical validation, AVEN is intended to automate experiments on PAVE's existing FPGA and microcontroller rig, including seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios will allow supported black-box tests to be compared across RTL simulation, FPGA prototypes and eventually fabricated silicon.
+For physical validation, the same approach is intended to automate experiments on PAVE's existing FPGA and microcontroller rig, including seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios will allow supported black-box tests to be compared across RTL simulation, FPGA prototypes and eventually fabricated silicon.
 
 The research objective is to compare this closed-loop methodology with conventional constrained-random and coverage-guided verification under comparable resource budgets, measuring confirmed defects, coverage, mutation detection, reproducibility and cost.
 
-AVEN is developed separately in a private repository and is not a dependency of PAVE. The public competition deliverables are intended to include reproducible tests, relevant experimental evidence and a description of AI usage, without requiring access to the orchestration framework or paid AI tools.
+The public competition deliverables are intended to include reproducible tests, relevant experimental evidence and a description of AI usage, without requiring paid AI tools to reproduce the results.
 
-**Status:** Architecture and methodology are in development. No defect-discovery rate, coverage improvement, autonomous hardware validation results or AI speedup is claimed before experiments are completed.
+**Status:** Methodology is in development. No defect-discovery rate, coverage improvement, autonomous hardware validation results or AI speedup is claimed before experiments are completed.
 
 ## FPGA test environment
 
@@ -236,7 +236,7 @@ Before submission, the project must verify the required competition shuttle/PDK 
 - [ ] Strengthen independent reference models, coverage and formal verification of concurrent state-machine behavior.
 - [ ] Automate repeatable RTL and FPGA validation campaigns.
 - [ ] Demonstrate coordinated traffic generation, fault injection, monitoring and checking.
-- [ ] Evaluate external agent-assisted verification against non-AI baselines.
+- [ ] Evaluate AI-driven verification and testing against non-AI baselines.
 - [x] Add timeout instrumentation and larger data buffering (development branch).
 - [ ] Investigate trace capture within the area and timing budget.
 - [ ] Document protocol scope, measured results, reproducible regressions, AI usage and known limitations in the competition write-up.

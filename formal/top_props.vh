@@ -73,15 +73,11 @@
     if (f_live && f_live_q)
       p_sync_two_cycles: assert (ui_sync == f_ui_q2 && pad_sync == f_pad_q2);
 
-    // ---- Pin mapping: each physical pin shows its owner's pin (the blocks
-    //      rotate each state machine's pins by its pin base: block_props) ----
-    p_pin_map: assert (
-      uo_out[0] == ({owner_hi[0], owner_lo[0]} == 2'd0 ? out0[0] : {owner_hi[0], owner_lo[0]} == 2'd1 ? out1[0] :
-                    {owner_hi[0], owner_lo[0]} == 2'd2 ? out2[0] : out3[0]) &&
-      uo_out[5] == ({owner_hi[5], owner_lo[5]} == 2'd0 ? out0[5] : {owner_hi[5], owner_lo[5]} == 2'd1 ? out1[5] :
-                    {owner_hi[5], owner_lo[5]} == 2'd2 ? out2[5] : out3[5]) &&
-      pins_oe[2] == ({owner_hi[2], owner_lo[2]} == 2'd0 ? oe0[2] : {owner_hi[2], owner_lo[2]} == 2'd1 ? oe1[2] :
-                     {owner_hi[2], owner_lo[2]} == 2'd2 ? oe2[2] : oe3[2]));
+    // ---- Pin mapping: no property here. One restating the owner mux
+    //      (uo_out = out<owner>) is the RTL itself, so Yosys folds it to
+    //      constant true and there is nothing to prove; the mapping is
+    //      checked in simulation (test_blocks.py) and pin rotation in
+    //      block_props. ----
     if (!rst_n)
       p_reset_syncs: assert (ui_sync == 8'h00 && pad_sync == 4'hF && pincfg == 8'h02);
     if (!rst_n)

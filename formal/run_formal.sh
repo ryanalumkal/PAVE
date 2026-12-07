@@ -34,12 +34,20 @@ for p in $props; do
     memory_map
     opt_clean
     chformal -assert -remove t:\$assert n:$p n:blk0.$p n:blk0.sm0.$p %u %u %d
+    select -assert-max 1 t:\$assert
     sat -tempinduct -prove-asserts -set-init-zero -seq 1 -maxsteps $steps \
         -show-public -dump_vcd $build/$p.vcd
   " > /dev/null 2>&1
+  rc=$?
 
-  if ! grep -q "Import proof for assert" "$log"; then
-    printf "ERROR    %s (no assertion of that name was selected: nothing proven)\n" "$p"
+  if [ "$rc" -eq 124 ]; then
+    printf "UNKNOWN  %s (timed out after %s s; raise FORMAL_TIMEOUT)\n" "$p" "$limit"
+    unknown=$((unknown + 1))
+  elif grep -q "^ERROR: Assertion failed: selection" "$log"; then
+    printf "ERROR    %s (more than one assertion selected: the name is ambiguous)\n" "$p"
+    unknown=$((unknown + 1))
+  elif ! grep -q "Import proof for assert" "$log"; then
+    printf "ERROR    %s (no assertion left: an unknown name, or Yosys optimised it away as constant true; nothing proven)\n" "$p"
     unknown=$((unknown + 1))
   elif grep -q "^ERROR" "$log"; then
     printf "ERROR    %s (%s)\n" "$p" "$(grep -m1 '^ERROR' "$log")"

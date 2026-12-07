@@ -794,13 +794,108 @@ def test_alu_skip(rig):
     check(got == [8, 5, 3, 9], "ALU results %r" % got)
 
 
+# ---------------------------------------------------------------------------
+# Data memory and extension instructions
+# ---------------------------------------------------------------------------
+
+
+def mem_write(chip, addr, data):
+    chip.xfer(P.cmd_mem_addr(addr))
+    chip.xfer(P.cmd_mem_write(data))
+
+
+def mem_read(chip, addr, n):
+    chip.xfer(P.cmd_mem_addr(addr))
+    return chip.xfer(P.cmd_mem_read(n))[1:]
+
+
+def test_dmem_host(rig):
+    """MEM_WRITE / MEM_READ, odd addresses (byte lanes) and the wrap at 2048,
+    on both chips (each has its own 2 KB)."""
+    rig.fresh()
+    for name, chip, seed in (("A", rig.a, 0x3B), ("B", rig.b, 0xC5)):
+        data = [(seed * (i + 7)) & 0xFF for i in range(48)]
+        mem_write(chip, 301, data)
+        got = mem_read(chip, 301, 48)
+        check(got == data, "chip %s readback %r" % (name, got))
+        mem_write(chip, P.DMEM_SIZE - 3, [1, 2, 3, 4, 5])
+        got = mem_read(chip, P.DMEM_SIZE - 3, 3) + mem_read(chip, 0, 2)
+        check(got == [1, 2, 3, 4, 5], "chip %s wrap %r" % (name, got))
+    check(mem_read(rig.a, 301, 1) != mem_read(rig.b, 301, 1), "the chips' memories are separate")
+
+
+def test_uart_buffer_to_buffer(rig):
+    """Chip A's UART TX plays a frame from its TX buffer, chip B's UART RX
+    captures it into its RX buffer: no FIFO traffic, the host only sets up
+    and reads the memory afterwards."""
+    rig.fresh(LINK_UART)
+    a, b = rig.a, rig.b
+    frame = [0x55, 0x00, 0xFF, 0xA5, 0x3C, 0x81, 0x7E, 0x12, 0xEF, 0x01, 0x80, 0x99]
+    b.xfer(P.cmd_rxbuf(0x200, 64))
+    b.xfer(P.cmd_route(push_ch=P.MEM))
+    b.load(P.UART_RX)
+    mem_write(a, 0x500, frame)
+    a.xfer(P.cmd_txbuf(0x500, len(frame)))
+    a.xfer(P.cmd_route(pull_ch=P.MEM))
+    a.load(P.UART_TX)
+    for _ in range(100):
+        if P.dma_status(b.xfer(P.cmd_dma_status()))["rx"] >= len(frame):
+            break
+        time.sleep(0.02)
+    st_a, st_b = P.dma_status(a.xfer(P.cmd_dma_status())), P.dma_status(b.xfer(P.cmd_dma_status()))
+    check(st_a["tx"] == len(frame), "A sent %d bytes" % st_a["tx"])
+    check(st_b["rx"] == len(frame), "B captured %d bytes" % st_b["rx"])
+    got = mem_read(b, 0x200, len(frame))
+    check(got == frame, "B's buffer %r" % got)
+    check(b.status() & P.ST_RX_EMPTY, "nothing went to B's RX FIFO")
+
+
+def test_ext_instructions(rig):
+    """STORE / LOAD, TIME16 past 255, a timeout ending a WAIT that never
+    releases (SKIP NT), and WRAP, read back through the RX FIFO."""
+    rig.fresh()
+    a = rig.a
+    mem_write(a, 0x123, [0x00, 0x6D])
+    for c in P.cmd_timeout(300):
+        a.xfer(c)
+    a.load([
+        P.set_osr(0xB4), P.out(P.ISR, 8), P.set_(P.X, 3), P.set_osr(0x01), P.out(P.Y, 8),  # {Y, X} = 0x103
+        P.set_(P.X, 0x03),
+        P.mem_store(P.ISR),                        # [0x103] = 0xB4
+        P.set_osr(0x23), P.out(P.X, 8),            # {Y, X} = 0x123
+        P.mem_load(P.ISR, inc=True), P.push(),     # 0x00, then {Y, X} = 0x124
+        P.mem_load(P.ISR), P.push(),               # 0x6D
+        P.time16(), P.tmo(), P.wait_event(1, 6),   # event flag 6 stays clear: the timeout ends it
+        P.time16(), P.skip(P.SKIP_NT), P.in_(P.Y, 8), P.push(),   # Y: the high byte, > 0
+        P.jmp(20),
+    ])
+    got = a.stream(n_rx=3)
+    check(got[:2] == [0x00, 0x6D], "LOAD %r" % got)
+    check(got[2] == 1, "timeout after 300 cycles: TIME16 high byte %d" % got[2])
+    check(mem_read(a, 0x103, 1) == [0xB4], "STORE")
+    check(P.dma_status(a.xfer(P.cmd_dma_status()))["timed_out"], "T set")
+    # WRAP: words 1-3 loop with no JMP, pushing X = 0, 1, 2, ...; word 4 (pins
+    # 7) is never reached. (Checked through the data: the probes sample the
+    # pins asynchronously, so a loop toggling them every cycle can't be read.)
+    a.xfer(P.cmd_wrap(1, 3))
+    a.load([P.set_(P.PINS, 0), P.in_(P.X, 8), P.push(), P.inc(P.X), P.set_(P.PINS, 7), P.jmp(5)])
+    got = a.stream(n_rx=20)
+    check(got == list(range(20)), "WRAP loop pushed %r" % got)
+    check(rig.probe()["a_uo"] & 7 == 0, "WRAP never ran past top")
+    a.xfer(P.cmd_wrap())
+    a.read_rx(P.FIFO_DEPTH)  # the PUSH it waits on goes through; then word 4
+    time.sleep(0.01)
+    check(rig.probe()["a_uo"] & 7 == 7, "WRAP off runs past top")
+
+
 TESTS = [test_reset_state, test_status, test_uart_loopback, test_spi_loopback,
          test_i2c_loopback, test_jmp_pin_upper_imem, test_two_sm_uarts, test_two_sm_irq,
          test_usb_enumeration, test_can_two_chips, test_can_arbitration,
          test_usb_and_can_together, test_i2c_long_and_exact_bytes, test_uart_formats,
          test_jtag_two_chips, test_swd_two_chips, test_ps2_two_chips, test_eth_two_chips,
          test_imem_bank7_and_live_write, test_exec_handshake, test_event_and_barrier,
-         test_uart_into_channel, test_alu_skip]
+         test_uart_into_channel, test_alu_skip, test_dmem_host, test_uart_buffer_to_buffer,
+         test_ext_instructions]
 
 if len(sys.argv) > 1:  # run only the named tests
     TESTS = [t for t in TESTS if any(name in t.__name__ for name in sys.argv[1:])]

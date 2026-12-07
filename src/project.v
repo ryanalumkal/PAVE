@@ -849,11 +849,18 @@ module pio_sm #(
                      (instr_ok || exec_pending) && !crc_hold;
   // PC after an instruction that doesn't jump (an EXEC leaves it alone). WRAP:
   // the word after wrap_top is wrap_bot (zero-overhead loops, as on RP2040).
-  function [4:0] pc_next(input [4:0] p, input en, input [4:0] top, input [4:0] bot);
-    pc_next = (en && p == top) ? bot : p + 5'd1;
-  endfunction
-  wire [4:0] pc_inc  = exec_pending ? pc : pc_next(pc, wrap_en, wrap_top, wrap_bot);
-  wire [4:0] pc_skip = pc_next(pc_inc, wrap_en, wrap_top, wrap_bot);  // SKIP taken
+  // The words one and two after pc are worked out side by side, from
+  // registers only (pc, the WRAP setup), and exec_pending picks between them
+  // last: the next-PC path into the IMEM address is the chip's slowest, so it
+  // gets no WRAP compare after the exec_pending select.
+  wire       at_top  = wrap_en && pc == wrap_top;           // pc + 1 wraps
+  wire       at_top1 = wrap_en && pc + 5'd1 == wrap_top;    // pc + 2 wraps
+  wire       bot_top = wrap_en && wrap_bot == wrap_top;     // a one-word loop
+  wire [4:0] pc_seq1 = at_top ? wrap_bot : pc + 5'd1;
+  wire [4:0] pc_seq2 = at_top  ? (bot_top ? wrap_bot : wrap_bot + 5'd1) :
+                       at_top1 ? wrap_bot : pc + 5'd2;
+  wire [4:0] pc_inc  = exec_pending ? pc : pc_seq1;
+  wire [4:0] pc_skip = exec_pending ? pc_seq1 : pc_seq2;      // SKIP taken
 
   // Opcode 100 is PUSH / PULL with bit 4 clear (RP2040's encoding: bits 4:0
   // are 0). With bit 4 set it is an extension instruction, [7:5] the

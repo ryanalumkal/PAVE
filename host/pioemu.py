@@ -1005,7 +1005,8 @@ UART_RX_BITCLK = [
     mov(ISR, ISR, MOV_BITREV),  # 7: LSB first -> normal bit order
     push(blk=0),                # 8
     wait_bit(),                 # 9: middle of the stop bit
-    jmp(0),                     # 10
+    wait(1, 0),                 # 10: line back at mark (a stop bit held low is not a start)
+    jmp(0),                     # 11
 ]
 
 # ---------------------------------------------------------------------------

@@ -637,7 +637,7 @@ memory. All but `UART_RX_BITCLK` run at one bit per 10 clock cycles, which is 5 
 |---------|-------|---------|--------|------------------------|----------------------|
 | `UART_TX` | 8 | `uo[0]` TX | | Data bytes | |
 | `UART_RX` | 9 | | `ui[0]` RX | | Received bytes |
-| `UART_RX_BITCLK` | 11 | | `ui[0]` RX | | Received bytes. Set up with `cmd_bitclk(cycles_per_bit, resync_pin=0)` |
+| `UART_RX_BITCLK` | 12 | | `ui[0]` RX | | Received bytes. Set up with `cmd_bitclk(cycles_per_bit, resync_pin=0)` |
 | `SPI_CONTROLLER` | 14 | `uo[0]` MOSI, `uo[1]` SCK, `uo[2]` CS_N | `ui[0]` MISO | `spi_frame(data)`: count − 1, then data | One byte read on MISO per byte sent |
 | `SPI_TARGET` | 13 | `uo[0]` MISO | `ui[0]` MOSI, `ui[1]` SCK, `ui[2]` CS_N | Reply bytes (0x00 when empty) | Bytes received on MOSI |
 | `I2C_CONTROLLER` | 15 | `uio[7]` SDA (open drain), `uo[1]` SCL | | `i2c_frame(writes, reads)`: bit count − 1, then the packed bitstream | Every bit sampled on SDA; `i2c_decode()` gives the ACKs and read data |

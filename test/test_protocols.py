@@ -437,3 +437,37 @@ async def test_uart_rx_bitclk(dut):
                 await Timer(bit_ps, unit="ps")
         got = await stream(a, n_rx=len(data))
         assert got == data, f"rate error {err:+.0%}: received {got}"
+
+
+@cocotb.test()
+async def test_uart_rx_bitclk_bad_stop_bit(dut):
+    """UART_RX_BITCLK after frames whose stop bit is low (framing errors), each
+    followed by a single bit of idle: it must wait for the line to return high
+    before looking for the next start bit, so the frames that follow arrive
+    intact. A bad frame's data bits are still pushed (there is no framing-error
+    status). 0x00 with a low stop bit is a 10-bit break."""
+    from cocotb.triggers import Timer
+
+    from spi_host import spi_transfer
+
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 0, 1)
+    cycles = 37.5
+    await spi_transfer(a, P.cmd_bitclk(cycles, resync_pin=0))
+    await start(a, P.UART_RX_BITCLK)
+    bit_ps = int(cycles * 10_000)  # clk is 10 ns
+
+    async def send(byte, stop=1):
+        for b in [0] + [(byte >> i) & 1 for i in range(8)] + [stop]:
+            set_bit(tb.a_ui_ext, 0, b)
+            await Timer(bit_ps, unit="ps")
+        if not stop:  # one bit of idle, the least a sender can give
+            set_bit(tb.a_ui_ext, 0, 1)
+            await Timer(bit_ps, unit="ps")
+
+    frames = [(0x55, 1), (0xA5, 0), (0x3C, 1), (0x00, 0), (0x81, 1), (0x7E, 1)]
+    for byte, stop in frames:
+        await send(byte, stop)
+    got = await stream(a, n_rx=len(frames))
+    assert got == [byte for byte, _ in frames], f"received {[hex(x) for x in got]}"

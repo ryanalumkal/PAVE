@@ -17,6 +17,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly, RisingEdge, Timer
 
 from pio_model import (
+    DMEM_SIZE,
+    Dmem,
     OP_PUSH,
     IN_SRCS,
     MOV_DESTS,
@@ -107,10 +109,27 @@ def dut_state(dut):
         ev=_int(dut.user_project.bus.ev),
         sync_arr=_int(dut.user_project.bus.arrived) & 1 if _int(dut.user_project.bus.arrived) is not None else None,
         sync_rel=_int(dut.user_project.bus.released) & 1 if _int(dut.user_project.bus.released) is not None else None,
+        mem_rv=_int(dut.user_project.data_mem.rvalid) & 1 if _int(dut.user_project.data_mem.rvalid) is not None else None,
         **{f: _int(getattr(s, f)) for f in (
             "lc_rx", "lc_tx", "lc_tx_lvl", "lc_tx_last", "lc_rx_prev", "lc_rx_last",
-            "lc_rx_bit", "lc_err", "lc_tx_run", "lc_rx_run")},
+            "lc_rx_bit", "lc_err", "lc_tx_run", "lc_rx_run",
+            "edge_last", "tmo_on", "t_flag", "tmo_cnt", "tmo_pc",
+            "rx_cnt", "rx_mark", "rx_wrapped", "tx_cnt", "tx_mark",
+            "wb_valid", "wb_addr", "wb_data", "pf_full", "pf_bad", "pf_q",
+            "ld_pend", "ld_valid", "rd_is_ld", "ld_addr", "ld_data")},
     )
+
+
+def init_dmem(dut, rng):
+    """Random data memory contents, in the DUT and in a Dmem the models of this
+    test share (the memory keeps its contents through reset, like the RTL)."""
+    dmem = Dmem()
+    mem = dut.user_project.data_mem.mem
+    for a in range(DMEM_SIZE):
+        v = rng.getrandbits(8)
+        mem[a].value = v
+        dmem.mem[a] = v
+    return dmem
 
 
 def interesting_byte(rng):
@@ -204,6 +223,8 @@ async def release_reset(dut, model, rng, randomize_state):
     if randomize_state:
         for name in STATE_REGS:
             deposit(dut, model, name, interesting_byte(rng))
+        if rng.random() < 0.25:  # start with the timeout run out: stalls give up
+            deposit(dut, model, "t_flag", 1)
     randomize_host_regs(dut, model, rng)
 
 
@@ -235,6 +256,31 @@ def randomize_host_regs(dut, model, rng):
     sm(dut).txn.value = txn
     model.txn = txn
     randomize_aux(dut, model, rng)
+    randomize_dmem_regs(dut, model, rng)
+
+
+def randomize_dmem_regs(dut, model, rng):
+    """Random data memory buffers (often routed, small so they fill and empty,
+    sometimes rings), WRAP and timeout setup. Written straight into the
+    registers, in the DUT and the model alike, so the counts carry on as they
+    are, as in the RTL."""
+    regs = {
+        "route": (0x08 if rng.random() < 0.6 else 0) | (0x80 if rng.random() < 0.5 else 0),
+        "rx_base": rng.choice([0, 1, rng.randrange(DMEM_SIZE), DMEM_SIZE - 2]),
+        "rx_len": rng.choice([1, 2, 3, rng.randint(1, 12), 0]),
+        "rx_ring": int(rng.random() < 0.3),
+        "tx_base": rng.choice([0, 1, rng.randrange(DMEM_SIZE), DMEM_SIZE - 2]),
+        "tx_len": rng.choice([1, 2, 3, rng.randint(1, 12), 0]),
+        "tx_ring": rng.getrandbits(1),
+        "wrap_en": int(rng.random() < 0.3),
+        "wrap_bot": rng.randrange(8),
+        "wrap_top": rng.randrange(4, 32),
+        "tmo_lim": rng.choice([0, 1, 2, rng.randint(1, 40), rng.randint(1, 300)]),
+        "tmo_pre": rng.choice([0, 0, 0, 1, 3]),
+    }
+    for name, value in regs.items():
+        getattr(sm(dut), name).value = value
+        setattr(model, name, value)
 
 
 def randomize_aux(dut, model, rng):
@@ -257,7 +303,7 @@ def randomize_aux(dut, model, rng):
         "rand_mask": rng.choice([0xFF, 0x01, 0x03, rng.getrandbits(8)]),
         "jit_mask": rng.choice([0, 0, 0, rng.randint(1, 7)]),
         "tmr_pre": rng.choice([0, 0, 1, 2, rng.randrange(8)]),
-        "mt_cfg": (int(rng.random() < 0.15) << 3) | rng.getrandbits(3) | (rng.getrandbits(2) << 4),
+        "mt_cfg": (int(rng.random() < 0.3) << 3) | rng.getrandbits(3) | (rng.getrandbits(2) << 4),
         "mt_val": mt_val,
         "mt_mask": mt_mask,
         "mt_rcfg": mt_rcfg,
@@ -306,12 +352,18 @@ async def clock_and_check(dut, model, sb, ui_in, uio7=None):
 
 def random_instr(rng, n):
     op = rng.choices(
-        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET, OP_IRQ, OP_PUSH],
-        weights=[3, 2, 3, 3, 3, 3, 2, 2],
+        [OP_JMP, OP_WAIT, OP_IN, OP_OUT, OP_MOV, OP_SET, OP_IRQ, OP_PUSH, "EXT"],
+        weights=[3, 2, 3, 3, 3, 3, 2, 2, 2],
     )[0]
     # Mostly short or no delays so programs still make progress in 64 cycles
     delay = ds(rng.choice([0, 0, 0, 1, rng.randrange(8)]), rng.choice([None, None, 0, 1]))
     count = rng.choice([0, rng.randint(1, 8), rng.randint(1, 8), rng.randint(9, 31)])
+    if op == "EXT":  # extension instructions: PUSH / PULL encoding with bit 4 set
+        xop = rng.choices(range(8), weights=[2, 2, 3, 1, 1, 2, 2, 3])[0]
+        arg = rng.getrandbits(4)
+        if xop == 2:
+            arg = int(rng.random() < 0.8)  # mostly arm
+        return encode(OP_PUSH, xop, 16 | arg, delay)
     if op == OP_JMP:
         return encode(OP_JMP, rng.randrange(8), rng.randrange(n), delay)
     if op == OP_WAIT:
@@ -330,11 +382,16 @@ def random_instr(rng, n):
             return encode_mov(4, rng.getrandbits(3), rng.getrandbits(2), delay)
         dest = rng.choice([d for d in range(8) if MOV_DESTS[d] != "PC"])
         return encode_mov(dest, rng.randrange(8), rng.randrange(4), delay)
-    if op == OP_PUSH:  # non-blocking (the RX FIFO is never read here), IfFull sometimes
+    if op == OP_PUSH:  # mostly non-blocking (the RX FIFO is never read here), IfFull sometimes;
+        # blocking PUSH / PULL now and then, which the timeout or the buffers release
+        if rng.random() < 0.2:
+            return encode(OP_PUSH, rng.choice([1, 5]), 0, delay)
+        if rng.random() < 0.3:  # PULL: from the TX buffer when routed
+            return encode(OP_PUSH, rng.choice([4, 6]), 0, delay)
         return encode(OP_PUSH, rng.choice([0, 0, 2]), 0, delay)
     if op == OP_IRQ:
-        if rng.random() < 0.3:  # SKIP cond (bits 7:5 = 111)
-            return encode(OP_IRQ, 0b111, rng.randrange(8), delay)
+        if rng.random() < 0.3:  # SKIP cond (bits 7:5 = 111), or on the timeout (bit 3)
+            return encode(OP_IRQ, 0b111, rng.choice([rng.randrange(8), rng.randrange(8), 8, 9]), delay)
         if rng.random() < 0.2:  # a global event flag (index[4])
             return encode(OP_IRQ, rng.getrandbits(1) << 1, 16 | rng.randrange(8), delay)
         if rng.random() < 0.3:  # CALL / RET (bit 7 set)
@@ -350,7 +407,7 @@ def random_instr(rng, n):
 def random_program(rng, depth):
     n = rng.randint(2, depth)
     body = [random_instr(rng, n) for _ in range(n - 1)]
-    if n >= 5 and rng.random() < 0.4:
+    if n >= 5 and rng.random() < 0.5:
         # snippets for goals random code rarely reaches
         f = rng.randrange(4)
         snippet = rng.choice([
@@ -363,6 +420,21 @@ def random_program(rng, depth):
              encode(OP_IRQ, 0b111, rng.randrange(6), 0)],
             # the CRC takes OUT PINS bits; an 8-bit OUT queues 7, so MOV X, CRC holds
             [encode(OP_SET, 3, 0b00011, 0), encode(OP_OUT, 0, 8, 0), encode_mov(1, 5, 0, 0)],
+            # STORE then LOAD the same byte (the write buffer drains first)
+            [encode(OP_PUSH, 6, 16 | rng.getrandbits(2), 0), encode(OP_PUSH, 5, 16 | rng.getrandbits(2), 0)],
+            # TMO, then a wait that the timeout ends, then SKIP on it
+            [encode(OP_PUSH, 2, 17, 0), encode(OP_WAIT, 0b011, 0, 0), encode(OP_IRQ, 0b111, 8 | rng.getrandbits(1), 0)],
+            # TMO; IRQ SET f; WAIT 0 IRQ f (stalls on the set flag until the timeout);
+            # then SKIP Z
+            [encode(OP_PUSH, 2, 17, 0), encode(OP_IRQ, 0, f, 0), encode(OP_WAIT, 2, f, 0),
+             encode(OP_IRQ, 0b111, 0, 0)],
+            # WAIT ANY on the pins in X
+            [encode(OP_SET, 1, rng.getrandbits(5), 0), encode(OP_PUSH, 1, 16 | rng.choice([1, 2]), 0)],
+            # back-to-back STOREs: the second waits for the write buffer
+            [encode(OP_PUSH, 6, 16 | 1, 0), encode(OP_PUSH, 6, 16 | 1, 0)],
+            # TMO, then blocking PUSHes until the buffer / FIFO fills and the timeout ends them
+            [encode(OP_PUSH, 2, 17, 0), encode(OP_PUSH, 1, 0, 0), encode(OP_PUSH, 1, 0, 0),
+             encode(OP_PUSH, 1, 0, 0)],
         ])
         i = rng.randrange(n - len(snippet))
         body[i:i + len(snippet)] = snippet
@@ -377,10 +449,11 @@ async def test_random_programs(dut):
     depth = imem_depth(dut)
     n_programs = int(os.environ.get("PIO_RANDOM_PROGRAMS", 300))
     coverage = Counter()
+    dmem = init_dmem(dut, rng)
 
     for i in range(n_programs):
         program = random_program(rng, depth)
-        model = PioModel(imem_depth=depth)
+        model = PioModel(imem_depth=depth, dmem=dmem)
         model.load(program)
         await reset_and_load(dut, program, depth)
         await release_reset(dut, model, rng, randomize_state=True)
@@ -395,7 +468,7 @@ async def test_random_programs(dut):
         coverage += model.coverage
 
     report, missed = coverage_report(
-        coverage, coverage_goals(include_out_pc=False, include_mov_pc=False)
+        coverage, coverage_goals(include_out_pc=False, include_mov_pc=False, include_ext=True)
     )
     dut._log.info(report)
     assert not missed, f"coverage holes: {missed}"
@@ -424,7 +497,7 @@ async def run_stream(dut, rng, words, cycles, label, refill_p=0.2):
     (up to 4 times) so directed sweeps don't silently lose entries.
     """
     depth = imem_depth(dut)
-    model = PioModel(imem_depth=depth)
+    model = PioModel(imem_depth=depth, dmem=init_dmem(dut, rng))
     await reset_and_load(dut, [], depth)
     await release_reset(dut, model, rng, randomize_state=True)
     sb = Scoreboard(dut, model, label)
@@ -536,9 +609,10 @@ async def test_async_reset_mid_program(dut):
     rng = random.Random(cocotb.RANDOM_SEED + 3)
     depth = imem_depth(dut)
 
+    dmem = init_dmem(dut, rng)
     for i in range(20):
         program = random_program(rng, depth)
-        model = PioModel(imem_depth=depth)
+        model = PioModel(imem_depth=depth, dmem=dmem)
         model.load(program)
         await reset_and_load(dut, program, depth)
         await release_reset(dut, model, rng, randomize_state=True)

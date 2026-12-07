@@ -7,22 +7,25 @@ FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = project.v
-# IHP's simulation model of the instruction memory macro (src/ has only its black box)
+# IHP's simulation models of the instruction and data memory macros (src/ has only
+# their black boxes)
 SRAM_MODELS = $(PWD)/models/RM_IHPSG13_2P_core_behavioral_bm_bist_ideal.v \
-              $(PWD)/models/RM_IHPSG13_2P_256x16_c2_bm_bist.v
+              $(PWD)/models/RM_IHPSG13_2P_256x16_c2_bm_bist.v \
+              $(PWD)/models/RM_IHPSG13_1P_core_behavioral_bm_bist.v \
+              $(PWD)/models/RM_IHPSG13_1P_1024x16_c2_bm_bist.v
 
 ifneq ($(GATES),yes)
 
-# RTL simulation. By default the instruction memory is a behavioural model
-# with the SRAM macro's timing. IMEM_SRAM=1 uses IHP's own model of the macro
-# (test/models), as the ASIC is built; IMEM_LATCH=1 the old latch memory; both
+# RTL simulation. By default the instruction and data memories are behavioural
+# models with the SRAM macros' timing. IMEM_SRAM=1 uses IHP's own models of the
+# macros (test/models), as the ASIC is built; IMEM_LATCH=1 the old latch memory; both
 # for the port-level tests only (test and test_scoreboard reach into the
 # behavioural memory). CRC_PARALLEL=1 builds the 8-bit CRC datapath.
 SIM_BUILD				= sim_build/rtl
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
 ifeq ($(IMEM_SRAM),1)
 SIM_BUILD				= sim_build/rtl_sram
-COMPILE_ARGS    += -DIMEM_SRAM -DFIFO_LATCH -DFUNCTIONAL
+COMPILE_ARGS    += -DIMEM_SRAM -DDMEM_SRAM -DFIFO_LATCH -DFUNCTIONAL
 VERILOG_SOURCES += $(SRAM_MODELS)
 endif
 ifeq ($(IMEM_LATCH),1)
@@ -78,9 +81,9 @@ else
 # test and test_scoreboard poke internal signals, so gate level runs only the
 # port-level tests in test_gl and test_spi.
 ifneq ($(GATES),yes)
-COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements
+COCOTB_TEST_MODULES = test,test_scoreboard,test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements,test_dmem
 else
-COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements
+COCOTB_TEST_MODULES = test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements,test_dmem
 endif
 endif
 

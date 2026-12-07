@@ -7,6 +7,7 @@
   reg        f_live_q;   // f_live held at the last edge too
   reg [7:0]  f_ui_q1, f_ui_q2;   // ui_in one and two edges ago
   reg [3:0]  f_pad_q1, f_pad_q2; // pad inputs (uio_in[4:7]) one and two edges ago
+  reg [3:0]  f_mem_rd;  // data memory read grants at the last edge
   // No async reset at or since the last clock edge
   wire       f_live = f_past_valid && f_rst_n_q && rst_n;
 
@@ -18,6 +19,7 @@
     f_ui_q2      <= f_ui_q1;
     f_pad_q1     <= pad_in;
     f_pad_q2     <= f_pad_q1;
+    f_mem_rd     <= mem_gnt & ~mem_we;
   end
 
   // Pad mode of SM pin k (PINCFG) and the pad that carries it
@@ -33,6 +35,13 @@
   endfunction
 
   always @(*) begin
+    // ---- Data memory: one access a cycle, only to a state machine that asks,
+    //      and a read's byte comes back exactly one cycle after its grant ----
+    p_mem_one_grant: assert ((mem_gnt & (mem_gnt - 4'd1)) == 4'd0);
+    p_mem_gnt_requested: assert ((mem_gnt & ~mem_req) == 4'd0);
+    if (f_live)
+      p_mem_rvalid: assert (mem_rvalid == f_mem_rd);
+
     // ---- Pins / host interface -------------------------------------------
     // the SPI host pins never change; a pad that is OFF keeps its status output
     p_uio_oe_host_fixed: assert (uio_oe[3:0] == 4'b0100 &&

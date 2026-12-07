@@ -54,6 +54,22 @@ module tt_um_ryanalumkal (
   wire  [7:0] host_ev_set, host_ev_clr;
   wire  [3:0] sync_mask, ch_flush;
 
+  // Shared data memory (dmem): per state machine k at bits [w*k +: w]
+  wire  [3:0] mem_req, mem_we, mem_gnt, mem_rvalid;
+  wire [43:0] mem_addr;
+  wire [31:0] mem_wdata;
+  wire  [7:0] mem_rdata, mem_hbuf;
+  wire        mem_adv;
+  wire  [7:0] cfg_rdata0, cfg_rdata1, cfg_rdata2, cfg_rdata3;
+
+  dmem data_mem (
+    .clk(clk), .rst_n(rst_n),
+    .req(mem_req), .we(mem_we), .addr(mem_addr), .wdata(mem_wdata),
+    .gnt(mem_gnt), .rvalid(mem_rvalid), .rdata(mem_rdata),
+    .host_data(host_data), .host_op(host_op), .host_arg(host_arg), .host_byte(host_byte),
+    .host_hi(host_hi), .host_pair(host_pair), .mem_adv(mem_adv), .hbuf_out(mem_hbuf)
+  );
+
   event_bus bus (
     .clk(clk), .rst_n(rst_n),
     .sm_ev_set(ev_set), .sm_ev_clr(ev_clr), .sm_arrive(sync_arrive), .sm_take(sync_take),
@@ -147,7 +163,10 @@ module tt_um_ryanalumkal (
     .out0(out0), .out1(out1), .oe0(oe0), .oe1(oe1), .irq(irq_b0),
     .running(running[1:0]), .tx_full(tx_full[1:0]), .tx_drained(tx_drained[1:0]),
     .rx_full(rx_full[1:0]), .rx_empty(rx_empty[1:0]), .rx_rdata0(rx_rdata0), .rx_rdata1(rx_rdata1),
-    .aux_rdata0(aux_rdata0), .aux_rdata1(aux_rdata1)
+    .aux_rdata0(aux_rdata0), .aux_rdata1(aux_rdata1),
+    .mem_req(mem_req[1:0]), .mem_we(mem_we[1:0]), .mem_addr(mem_addr[21:0]),
+    .mem_wdata(mem_wdata[15:0]), .mem_gnt(mem_gnt[1:0]), .mem_rvalid(mem_rvalid[1:0]),
+    .mem_rdata(mem_rdata), .cfg_rdata0(cfg_rdata0), .cfg_rdata1(cfg_rdata1)
   );
 
   pio_block blk1 (
@@ -169,7 +188,10 @@ module tt_um_ryanalumkal (
     .out0(out2), .out1(out3), .oe0(oe2), .oe1(oe3), .irq(irq_b1),
     .running(running[3:2]), .tx_full(tx_full[3:2]), .tx_drained(tx_drained[3:2]),
     .rx_full(rx_full[3:2]), .rx_empty(rx_empty[3:2]), .rx_rdata0(rx_rdata2), .rx_rdata1(rx_rdata3),
-    .aux_rdata0(aux_rdata2), .aux_rdata1(aux_rdata3)
+    .aux_rdata0(aux_rdata2), .aux_rdata1(aux_rdata3),
+    .mem_req(mem_req[3:2]), .mem_we(mem_we[3:2]), .mem_addr(mem_addr[43:22]),
+    .mem_wdata(mem_wdata[31:16]), .mem_gnt(mem_gnt[3:2]), .mem_rvalid(mem_rvalid[3:2]),
+    .mem_rdata(mem_rdata), .cfg_rdata0(cfg_rdata2), .cfg_rdata1(cfg_rdata3)
   );
 
   // ui_in  = input pins (WAIT, IN, MOV)
@@ -204,6 +226,10 @@ module tt_um_ryanalumkal (
                 (rsel == 2'd2) ? rx_rdata2 : rx_rdata3),
     .aux_rdata ((rsel == 2'd0) ? aux_rdata0 : (rsel == 2'd1) ? aux_rdata1 :
                 (rsel == 2'd2) ? aux_rdata2 : aux_rdata3),
+    .cfg_rdata ((rsel == 2'd0) ? cfg_rdata0 : (rsel == 2'd1) ? cfg_rdata1 :
+                (rsel == 2'd2) ? cfg_rdata2 : cfg_rdata3),
+    .mem_rdata (mem_hbuf),
+    .mem_adv   (mem_adv),
     .imem_we   (host_imem_we),
     .imem_addr (host_imem_addr),
     .imem_wdata(host_imem_wdata),
@@ -308,7 +334,17 @@ module pio_block (
   output wire  [7:0] rx_rdata0,
   output wire  [7:0] rx_rdata1,
   output wire  [7:0] aux_rdata0,     // AUX readback of each state machine
-  output wire  [7:0] aux_rdata1
+  output wire  [7:0] aux_rdata1,
+  // Data memory (dmem), per state machine packed {sm1, sm0}
+  output wire  [1:0] mem_req,
+  output wire  [1:0] mem_we,
+  output wire [21:0] mem_addr,
+  output wire [15:0] mem_wdata,
+  input  wire  [1:0] mem_gnt,
+  input  wire  [1:0] mem_rvalid,
+  input  wire  [7:0] mem_rdata,
+  output wire  [7:0] cfg_rdata0,     // DMASTAT readback of each state machine
+  output wire  [7:0] cfg_rdata1
 );
 
   wire  [4:0] pc0, pc1;
@@ -438,7 +474,10 @@ module pio_block (
     .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
     .running(running[0]), .tx_full(tx_full[0]), .tx_fifo_empty(tx_empty0), .tx_drained(tx_drained[0]),
     .rx_fifo_full(rx_full[0]), .rx_empty(rx_empty[0]), .rx_rdata(rx_rdata0),
-    .aux_rdata(aux_rdata0)
+    .aux_rdata(aux_rdata0),
+    .mem_req(mem_req[0]), .mem_we(mem_we[0]), .mem_addr(mem_addr[11*0 +: 11]),
+    .mem_wdata(mem_wdata[8*0 +: 8]), .mem_gnt(mem_gnt[0]), .mem_rvalid(mem_rvalid[0]),
+    .mem_rdata(mem_rdata), .cfg_rdata(cfg_rdata0)
   );
 
   pio_sm #(.BANK_RESET(3'd1)) sm1 (
@@ -462,7 +501,10 @@ module pio_block (
     .crc_poly_b(crc_poly_b), .crc_init_b(crc_init_b), .crc_check_b(crc_check_b),
     .running(running[1]), .tx_full(tx_full[1]), .tx_fifo_empty(tx_empty1), .tx_drained(tx_drained[1]),
     .rx_fifo_full(rx_full[1]), .rx_empty(rx_empty[1]), .rx_rdata(rx_rdata1),
-    .aux_rdata(aux_rdata1)
+    .aux_rdata(aux_rdata1),
+    .mem_req(mem_req[1]), .mem_we(mem_we[1]), .mem_addr(mem_addr[11*1 +: 11]),
+    .mem_wdata(mem_wdata[8*1 +: 8]), .mem_gnt(mem_gnt[1]), .mem_rvalid(mem_rvalid[1]),
+    .mem_rdata(mem_rdata), .cfg_rdata(cfg_rdata1)
   );
 
   wire _unused_blk = &{tx_empty0, tx_empty1, 1'b0};
@@ -512,7 +554,16 @@ module pio_sm #(
   output wire  [1:0] ch_pull_ch,
   input  wire        ch_empty,
   input  wire  [7:0] ch_rdata,
-  output wire        sm_reset,  // CTRL state machine reset (the event bus drops its barrier state)
+  output wire        sm_reset,  // CTRL state machine reset, or a timed-out WAIT SYNC (the event bus drops its barrier state)
+  // Data memory (dmem): one access at a time, from registered state
+  output wire        mem_req,
+  output wire        mem_we,
+  output wire [10:0] mem_addr,
+  output wire  [7:0] mem_wdata,
+  input  wire        mem_gnt,    // the access goes ahead this cycle
+  input  wire        mem_rvalid, // the read granted last cycle returns mem_rdata now
+  input  wire  [7:0] mem_rdata,
+  output wire  [7:0] cfg_rdata,  // DMASTAT (SMCFG 0xC6) reply byte host_idx
   // Host bus from spi_host_if: host_cmd pulses with a command byte (host_op,
   // host_arg from it), host_data with each following byte (host_idx counts
   // them; with host_pair set it is the low byte of {host_hi, host_byte}).
@@ -590,8 +641,18 @@ module pio_sm #(
   wire        mt_halt;        // a rule tripped with halt on: stop running
   // SMCFG sub-commands (0xC1-0xC3): pins and channels
   reg   [4:0] pinctl;   // 0xC1: [2:0] side-set pin, [3] release PINDIRS while halted, [4] input map on
-  reg   [6:0] route;    // 0xC3: [1:0] PUSH channel, [2] PUSH to it, [5:4] PULL channel, [6] PULL from it
+  reg   [7:0] route;    // 0xC3: [1:0] PUSH channel, [2] PUSH to it, [3] PUSH to the RX buffer,
+                        //       [5:4] PULL channel, [6] PULL from it, [7] PULL from the TX buffer
   localparam [23:0] IN_MAP_IDENTITY = 24'hFAC688;  // pin i reads pin i
+  // Data memory buffers (0xC4 RXBUF, 0xC5 TXBUF): base, length (0: 2048), ring
+  reg  [10:0] rx_base, rx_len, tx_base, tx_len;
+  reg         rx_ring, tx_ring;
+  // WRAP (0xC7): a non-jumping instruction at wrap_top goes on at wrap_bot
+  reg         wrap_en;
+  reg   [4:0] wrap_bot, wrap_top;
+  // Timeout (AUX 0x76 limit {hi, lo}, 0x77 prescaler): see TMO
+  reg  [15:0] tmo_lim;
+  reg   [2:0] tmo_pre;
 
   wire hcmd  = host_en && host_cmd;
   wire hdata = host_en && host_data;
@@ -615,7 +676,18 @@ module pio_sm #(
       mt_cfg    <= 6'd0;
       pinctl    <= 5'd1;   // side-set on pin 1
       in_map    <= IN_MAP_IDENTITY;
-      route     <= 7'd0;
+      route     <= 8'd0;
+      rx_base   <= 11'd0;
+      rx_len    <= 11'd0;
+      rx_ring   <= 1'b0;
+      tx_base   <= 11'd0;
+      tx_len    <= 11'd0;
+      tx_ring   <= 1'b0;
+      wrap_en   <= 1'b0;
+      wrap_bot  <= 5'd0;
+      wrap_top  <= 5'd31;
+      tmo_lim   <= 16'd0;
+      tmo_pre   <= 3'd0;
       mt_val    <= 32'd0;
       mt_mask   <= 32'd0;
       mt_rcfg   <= 28'd0;
@@ -630,8 +702,10 @@ module pio_sm #(
         4'd2: jit_mask  <= host_byte[2:0];
         4'd3: tmr_pre   <= host_byte[2:0];
         4'd4: mt_cfg    <= host_byte[5:0];
+        4'd7: tmo_pre   <= host_byte[2:0];
         default: ;
       endcase
+      if (haux && (host_arg == 4'd6) && host_pair) tmo_lim <= {host_hi, host_byte};
       if (haux && host_arg[3]) case (host_idx)
         5'd0: mt_val[8*host_arg[1:0] +: 8]  <= host_byte;
         5'd1: mt_mask[8*host_arg[1:0] +: 8] <= host_byte;
@@ -663,7 +737,25 @@ module pio_sm #(
           end
           4'd1: if (host_idx == 5'd0) pinctl <= host_byte[4:0];
           4'd2: if (host_idx < 5'd3) in_map[8*host_idx[1:0] +: 8] <= host_byte;  // LSB first
-          4'd3: if (host_idx == 5'd0) route <= host_byte[6:0];
+          4'd3: if (host_idx == 5'd0) route <= host_byte;
+          4'd4: case (host_idx)  // RXBUF: base {hi, lo}, then {ring, len[10:8]}, len[7:0]
+            5'd0: rx_base[10:8] <= host_byte[2:0];
+            5'd1: rx_base[7:0]  <= host_byte;
+            5'd2: {rx_ring, rx_len[10:8]} <= {host_byte[7], host_byte[2:0]};
+            5'd3: rx_len[7:0]   <= host_byte;
+            default: ;
+          endcase
+          4'd5: case (host_idx)  // TXBUF: the same
+            5'd0: tx_base[10:8] <= host_byte[2:0];
+            5'd1: tx_base[7:0]  <= host_byte;
+            5'd2: {tx_ring, tx_len[10:8]} <= {host_byte[7], host_byte[2:0]};
+            5'd3: tx_len[7:0]   <= host_byte;
+            default: ;
+          endcase
+          4'd7: begin            // WRAP: {enable, bottom}, top
+            if (host_idx == 5'd0) {wrap_en, wrap_bot} <= {host_byte[7], host_byte[4:0]};
+            if (host_idx == 5'd1) wrap_top <= host_byte[4:0];
+          end
           default: ;
         endcase
         default: ;  // CRC: pio_block; EXEC: spi_host_if holds the word; AUX: above
@@ -755,8 +847,42 @@ module pio_sm #(
   // doesn't need one)
   wire       issue = (sm_exec || exec_pending) && !sm_rst && (delay_cnt == 4'd0) &&
                      (instr_ok || exec_pending) && !crc_hold;
-  // PC after an instruction that doesn't jump (an EXEC leaves it alone)
-  wire [4:0] pc_inc = exec_pending ? pc : pc + 5'd1;
+  // PC after an instruction that doesn't jump (an EXEC leaves it alone). WRAP:
+  // the word after wrap_top is wrap_bot (zero-overhead loops, as on RP2040).
+  function [4:0] pc_next(input [4:0] p, input en, input [4:0] top, input [4:0] bot);
+    pc_next = (en && p == top) ? bot : p + 5'd1;
+  endfunction
+  wire [4:0] pc_inc  = exec_pending ? pc : pc_next(pc, wrap_en, wrap_top, wrap_bot);
+  wire [4:0] pc_skip = pc_next(pc_inc, wrap_en, wrap_top, wrap_bot);  // SKIP taken
+
+  // Opcode 100 is PUSH / PULL with bit 4 clear (RP2040's encoding: bits 4:0
+  // are 0). With bit 4 set it is an extension instruction, [7:5] the
+  // operation and [3:0] its argument (see the data memory and timeout below):
+  //   0 WAIT EDGE  [3] rising (else falling), [2:0] pin
+  //   1 WAIT ANY   [1:0] 0 event flags, 1 pins high, 2 pins low, 3 block IRQ
+  //                flags; [2] clear the flags that fired. Mask in X; X gets the hits
+  //   2 TMO        [0] arm the timeout (else disarm); both clear T
+  //   3 TIME16     {Y, X} = the timer (16 bits), which restarts
+  //   4 MATCH      run the matcher on ISR without pushing; Z = a rule hit,
+  //                C = a rule tripped; [0] then clear ISR
+  //   5 LOAD       OSR ([1]: ISR) = dmem[{Y[2:0], X}]; [0] then {Y, X} += 1
+  //   6 STORE      dmem[{Y[2:0], X}] = ISR ([1]: OSR); [0] then {Y, X} += 1
+  //   7 PEEK       X / Y / ISR / OSR ([1:0]) = the next byte PULL would take,
+  //                which stays; [2] don't wait if there is none
+  wire       is_pp   = (opcode == 3'b100) && !instr_reg[4];
+  wire       is_ext  = (opcode == 3'b100) &&  instr_reg[4];
+  wire [2:0] ext_op  = instr_reg[7:5];
+  wire [3:0] ext_arg = instr_reg[3:0];
+  localparam [2:0] X_EDGE = 3'd0, X_ANY = 3'd1, X_TMO = 3'd2, X_TIME = 3'd3,
+                   X_MATCH = 3'd4, X_LOAD = 3'd5, X_STORE = 3'd6, X_PEEK = 3'd7;
+  wire       x_edge  = is_ext && ext_op == X_EDGE;
+  wire       x_any   = is_ext && ext_op == X_ANY;
+  wire       x_tmo   = is_ext && ext_op == X_TMO;
+  wire       x_time  = is_ext && ext_op == X_TIME;
+  wire       x_match = is_ext && ext_op == X_MATCH;
+  wire       x_load  = is_ext && ext_op == X_LOAD;
+  wire       x_store = is_ext && ext_op == X_STORE;
+  wire       x_peek  = is_ext && ext_op == X_PEEK;
 
   // SET OSR, imm8 (SET destination 7) and SET FIFO, v (destination 6):
   //   v[0] RX commit  v[1] RX discard  v[2] TX commit  v[3] TX rewind
@@ -768,14 +894,20 @@ module pio_sm #(
   // ROUTE: PUSH into a byte channel instead of the RX FIFO, PULL from one
   // instead of the TX FIFO (event_bus). The program sees the channel as its
   // FIFO: full / empty, blocking and status reads included.
-  wire       route_push = route[2];
-  wire       route_pull = route[6];
-  wire       tx_empty, rx_full;  // what the program sees: its FIFO or its channel
-  assign     tx_empty   = route_pull ? ch_empty : tx_fifo_empty;
-  assign     rx_full    = route_push ? ch_full  : rx_fifo_full;
-  wire [7:0] pull_data  = route_pull ? ch_rdata : tx_rdata;
-  wire       pull_want  = issue && (opcode == 3'b100) && push_pull_dir && !(flag_6 && !osr_empty);
-  wire       push_want  = issue && (opcode == 3'b100) && !push_pull_dir && !(flag_6 && !isr_full);
+  // ROUTE bits 3 / 7 do the same with the state machine's buffers in the data
+  // memory (see below), and win over a channel.
+  wire       route_push_mem = route[3];
+  wire       route_pull_mem = route[7];
+  wire       route_push = route[2] && !route_push_mem;
+  wire       route_pull = route[6] && !route_pull_mem;
+  wire       rx_mem_full, pf_valid;
+  wire [7:0] pf_data;
+  wire       tx_empty, rx_full;  // what the program sees: its FIFO, channel or buffer
+  assign     tx_empty   = route_pull_mem ? !pf_valid : route_pull ? ch_empty : tx_fifo_empty;
+  assign     rx_full    = route_push_mem ? rx_mem_full : route_push ? ch_full : rx_fifo_full;
+  wire [7:0] pull_data  = route_pull_mem ? pf_data : route_pull ? ch_rdata : tx_rdata;
+  wire       pull_want  = issue && is_pp && push_pull_dir && !(flag_6 && !osr_empty);
+  wire       push_want  = issue && is_pp && !push_pull_dir && !(flag_6 && !isr_full);
   assign     ch_pull_req = route_pull && pull_want;
   assign     ch_push_req = route_push && push_want;
   assign     ch_pull_ch  = route[5:4];
@@ -788,8 +920,10 @@ module pio_sm #(
 
   wire       tx_wr_en = host_tx_wr;
   wire [7:0] tx_wdata = host_tx_wdata;
-  wire       tx_rd_en = pull_do && !route_pull;
-  wire       rx_wr_en = push_do && !route_push;
+  wire       tx_rd_en = pull_do && !route_pull && !route_pull_mem;
+  wire       rx_wr_en = push_do && !route_push && !route_push_mem;
+  wire       pull_mem = pull_do && route_pull_mem;
+  wire       push_mem = push_do && route_push_mem;
   wire [7:0] rx_wdata = isr;
   wire       rx_rd_en = host_rx_rd;
 
@@ -1118,25 +1252,27 @@ module pio_sm #(
   end
 
   // Timer. Counts state machine cycles, once every 2^tmr_pre (AUX 0x73), up to
-  // 255 (it sticks there). IN TIMER, n (IN source 4) reads it and restarts it
-  // with its prescaler, so each read gives the time since the last one: with
-  // tmr_pre = 0, two IN TIMERs k cycles apart read k (the count includes the
-  // reading cycle).
-  reg   [7:0] tmr;
+  // 65535 (it sticks there). IN TIMER, n (IN source 4) reads it, as 255 once
+  // past 255, and restarts it with its prescaler, so each read gives the time
+  // since the last one: with tmr_pre = 0, two IN TIMERs k cycles apart read k
+  // (the count includes the reading cycle). TIME16 reads all 16 bits into
+  // {Y, X} and restarts it the same way, for pulses longer than 255 counts.
+  reg  [15:0] tmr;
   reg   [6:0] tmr_cnt;  // prescaler: cycles since the last read
   wire  [6:0] tmr_low   = 7'h7F >> (3'd7 - tmr_pre);  // the prescaler's low tmr_pre bits
   wire        tmr_tick  = (tmr_cnt & tmr_low) == tmr_low;
-  wire  [7:0] tmr_val   = (tmr == 8'hFF) ? 8'hFF : tmr + {7'd0, tmr_tick && sm_exec};
-  wire        tmr_read  = issue && (opcode == 3'b010) && (src_high == 3'b100);
+  wire [15:0] tmr_val16 = (tmr == 16'hFFFF) ? 16'hFFFF : tmr + {15'd0, tmr_tick && sm_exec};
+  wire  [7:0] tmr_val   = (tmr_val16[15:8] != 8'd0) ? 8'hFF : tmr_val16[7:0];
+  wire        tmr_read  = issue && (((opcode == 3'b010) && (src_high == 3'b100)) || x_time);
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      tmr     <= 8'd0;
+      tmr     <= 16'd0;
       tmr_cnt <= 7'd0;
     end else if (sm_rst || tmr_read) begin
-      tmr     <= 8'd0;
+      tmr     <= 16'd0;
       tmr_cnt <= 7'd0;
     end else if (sm_exec) begin
-      tmr     <= tmr_val;
+      tmr     <= tmr_val16;
       tmr_cnt <= tmr_cnt + 7'd1;
     end
   end
@@ -1159,8 +1295,10 @@ module pio_sm #(
   // the RX FIFO. Tripped rules are also kept in mt_seen until the host writes
   // AUX 0x74. Every AUX data byte returns {mt_seen, mt_hits}.
   reg   [3:0] mt_idx, mt_hits, mt_seen;
-  wire        mt_ev    = issue && (opcode == 3'b100) && !push_pull_dir &&
-                         !(flag_6 && !isr_full) && (!rx_full || !flag_5);
+  // (MATCH runs the matcher on ISR the same way, without pushing it)
+  wire        mt_ev    = (issue && is_pp && !push_pull_dir &&
+                          !(flag_6 && !isr_full) && (!rx_full || !flag_5)) ||
+                         (issue && x_match);
   wire        mt_frame = issue && (opcode == 3'b101) && (dest == 3'b011);
   wire  [3:0] mt_hit;   // rules hitting the byte pushed now
   wire  [3:0] mt_trip;  // ... with trip set
@@ -1217,9 +1355,68 @@ module pio_sm #(
                    (wait_src == WAIT_SYNC) ? sync_rel :
                                              (wait_gpio == wait_pol);
   wire wait_sync = issue && (opcode == 3'b001) && (wait_src == WAIT_SYNC);
-  assign sync_arrive = wait_sync && !sync_rel;
+  // A WAIT SYNC that times out (t_flag, below) leaves the barrier: its arrival
+  // is withdrawn, as on a state machine reset
+  assign sync_arrive = wait_sync && !sync_rel && !t_flag;
   assign sync_take   = wait_sync && sync_rel;
-  assign sm_reset    = sm_rst;
+  assign sm_reset    = sm_rst || (wait_sync && !sync_rel && t_flag);
+
+  // WAIT EDGE: stall until the pin goes to the polarity, from the other level
+  // in the state machine cycle before. edge_last is the pins as the last state
+  // machine cycle saw them (followed every clock while halted, so an edge
+  // never comes from before the start).
+  reg  [7:0] edge_last;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n)                   edge_last <= 8'd0;
+    else if (sm_exec || !running) edge_last <= sm_in;
+  end
+  wire edge_cond = (sm_in[ext_arg[2:0]] == ext_arg[3]) && (edge_last[ext_arg[2:0]] != ext_arg[3]);
+
+  // WAIT ANY: stall until any source bit in the mask X is set; then X = the
+  // bits that were (with [2], event / IRQ flags among them are cleared, like
+  // WAIT 1 IRQ). A timeout leaves X = 0.
+  wire [7:0] any_src = (ext_arg[1:0] == 2'd0) ? ev :
+                       (ext_arg[1:0] == 2'd1) ? sm_in :
+                       (ext_arg[1:0] == 2'd2) ? ~sm_in : {4'd0, irq};
+  wire [7:0] any_hit = any_src & x;
+  wire       any_clr = issue && x_any && ext_arg[2] && (any_hit != 8'd0);
+  wire [7:0] any_ev_clr  = (any_clr && ext_arg[1:0] == 2'd0) ? any_hit : 8'd0;
+  wire [3:0] any_irq_clr = (any_clr && ext_arg[1:0] == 2'd3) ? any_hit[3:0] : 4'd0;
+
+  // Timeout. TMO 1 arms it: tmo_cnt counts tmo_lim (AUX 0x76) ticks, one every
+  // 2^tmo_pre (AUX 0x77) state machine cycles, and then sets T (t_flag). While
+  // T is set, an instruction that would stall (any WAIT, a blocking PUSH /
+  // PULL, WAIT EDGE / ANY, PEEK) gives up and goes on instead, without its
+  // effect, so a program can't hang on a line that never moves; SKIP T / NT
+  // branches on it. T stays set until the next TMO (TMO 0 disarms).
+  reg        tmo_on, t_flag;
+  reg [15:0] tmo_cnt;
+  reg  [6:0] tmo_pc;
+  wire [6:0] tmo_low  = 7'h7F >> (3'd7 - tmo_pre);
+  wire       tmo_tick = sm_exec && ((tmo_pc & tmo_low) == tmo_low);
+  wire       tmo_set  = issue && x_tmo;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      tmo_on <= 1'b0; t_flag <= 1'b0; tmo_cnt <= 16'd0; tmo_pc <= 7'd0;
+    end else if (sm_rst) begin
+      tmo_on <= 1'b0; t_flag <= 1'b0; tmo_cnt <= 16'd0; tmo_pc <= 7'd0;
+    end else if (tmo_set) begin
+      tmo_on  <= ext_arg[0];
+      t_flag  <= 1'b0;
+      tmo_cnt <= tmo_lim;
+      tmo_pc  <= 7'd0;
+    end else if (tmo_on && sm_exec) begin
+      tmo_pc <= tmo_pc + 7'd1;
+      if (tmo_tick) begin
+        if (tmo_cnt <= 16'd1) begin  // tmo_lim ticks (0 counts as 1)
+          tmo_on  <= 1'b0;
+          t_flag  <= 1'b1;
+          tmo_cnt <= 16'd0;
+        end else
+          tmo_cnt <= tmo_cnt - 16'd1;
+      end
+    end
+  end
 
   // IRQ (bit 7 clear): set flag index[1:0], or clear it with bit 6 (Clr). Bit 5
   // (RP2040's Wait) is ignored: wait with WAIT 0 IRQ. A CTRL state machine
@@ -1238,18 +1435,189 @@ module pio_sm #(
   wire       blk_set  = irq_op && !flag_6 && !index[4];
   wire       blk_clr  = ((irq_op && flag_6) || irq_take) && !index[4];
   assign irq_set = (blk_set ? irq_bit : 4'd0) | mt_irq;
-  assign irq_clr = sm_rst ? 4'hF : blk_clr ? irq_bit : 4'd0;
+  assign irq_clr = sm_rst ? 4'hF : (blk_clr ? irq_bit : 4'd0) | any_irq_clr;
   assign ev_set  = ((irq_op && !flag_6 && index[4]) ? ev_bit : 8'd0) | mt_evbit;
-  assign ev_clr  = (((irq_op && flag_6) || irq_take) && index[4]) ? ev_bit : 8'd0;
+  assign ev_clr  = ((((irq_op && flag_6) || irq_take) && index[4]) ? ev_bit : 8'd0) | any_ev_clr;
 
   // Instructions that stall (re-execute next cycle without advancing). The
   // delay only starts once the instruction completes; side-set applies anyway.
+  // ---- Data memory client ----
+  // The shared data memory (dmem, 2048 bytes) takes one access a cycle from
+  // the host or a state machine. Each state machine has one request, from
+  // registered state only, in this order:
+  //   1. its write buffer (one byte, from STORE or a PUSH to the RX buffer)
+  //   2. LOAD's read
+  //   3. the TX buffer's prefetch: the next byte a PULL takes, read ahead
+  // A read returns one cycle after its grant (mem_rvalid), and only one is in
+  // flight at a time.
+  //
+  // RX buffer (RXBUF): with ROUTE[3], PUSH writes ISR to rx_base + rx_cnt and
+  // counts on; full at rx_len bytes, or in ring mode wrapping to the start
+  // (rx_wrapped records that). TX buffer (TXBUF): with ROUTE[7], PULL takes
+  // tx_base + tx_cnt; empty after tx_len bytes, or wrapping in ring mode (a
+  // pattern that plays forever). Each keeps a mark, always on (like FIFO
+  // transactions): SET FIFO RX commit / discard and TX commit / rewind / flush
+  // act on the buffers as on the FIFOs. A buffer setup, CTRL FIFO flush or
+  // state machine reset starts both counts and marks at 0.
+  wire [11:0] rx_len12 = {rx_len == 11'd0, rx_len};  // 0 means 2048
+  wire [11:0] tx_len12 = {tx_len == 11'd0, tx_len};
+  reg  [11:0] rx_cnt, rx_mark, tx_cnt, tx_mark;
+  reg         rx_wrapped;
+  reg         wb_valid;
+  reg  [10:0] wb_addr;
+  reg   [7:0] wb_data;
+  reg         pf_full, pf_bad;
+  reg   [7:0] pf_q;
+  reg         ld_pend, ld_valid, rd_is_ld;
+  reg  [10:0] ld_addr;
+  reg   [7:0] ld_data;
+
+  wire        rx_setup = hdata && (host_op == CMD_SMCFG) && (host_arg == 4'd4) && (host_idx == 5'd3);
+  wire        tx_setup = hdata && (host_op == CMD_SMCFG) && (host_arg == 4'd5) && (host_idx == 5'd3);
+  wire        route_wr = hdata && (host_op == CMD_SMCFG) && (host_arg == 4'd3) && (host_idx == 5'd0);
+  wire        buf_clr  = sm_rst || fifo_clr;
+  wire        rx_commit  = set_fifo && set_data[0];
+  wire        rx_discard = set_fifo && set_data[1];
+  wire        tx_commit  = set_fifo && set_data[2];
+  wire        tx_rewind  = set_fifo && set_data[3];
+  wire        tx_flush   = set_fifo && set_data[4];
+  // anything that moves the TX buffer other than a PULL drops the prefetch
+  wire        tx_change  = buf_clr || tx_setup || route_wr || tx_rewind || tx_flush;
+
+  assign      rx_mem_full = wb_valid || (!rx_ring && rx_cnt == rx_len12);
+  wire        tx_avail    = tx_cnt != tx_len12;
+  wire [10:0] rx_addr     = rx_base + rx_cnt[10:0];
+  wire [10:0] tx_addr     = tx_base + tx_cnt[10:0];
+  assign      pf_valid    = pf_full;
+  assign      pf_data     = pf_q;
+
+  wire        want_pf  = route_pull_mem && !pf_full && tx_avail;
+  assign      mem_req   = wb_valid || (!mem_rvalid && (ld_pend || want_pf));
+  assign      mem_we    = wb_valid;
+  assign      mem_addr  = wb_valid ? wb_addr : ld_pend ? ld_addr : tx_addr;
+  assign      mem_wdata = wb_data;
+  wire        gnt_rd    = mem_gnt && !wb_valid;
+  wire        ld_ret    = mem_rvalid && rd_is_ld && ld_pend;
+  wire        pf_ret    = mem_rvalid && !rd_is_ld;
+
+  // LOAD: the first issue latches the address and stalls; it completes when
+  // the byte is back (taken the cycle it returns, or later from ld_data), for
+  // the address it wants now. Any other instruction issuing drops a LOAD in
+  // progress (a host EXEC or IMEM write can take the state machine away from
+  // a stalled LOAD), so a byte read for one LOAD never completes another.
+  // STORE completes at once into the write buffer, unless that is still full.
+  wire [10:0] yx_addr    = {y[2:0], x};
+  wire        ld_hit     = ld_addr == yx_addr;
+  wire        ld_ready   = ld_hit && (ld_valid || ld_ret);
+  wire  [7:0] ld_byte    = ld_valid ? ld_data : mem_rdata;
+  wire        load_stall  = x_load && !ld_ready;
+  wire        store_stall = x_store && wb_valid;
+  wire        load_done  = issue && x_load && ld_ready;
+  wire        ld_start   = issue && x_load && !ld_ready && !ld_pend;
+  wire        ld_drop    = issue && !x_load;
+  wire        store_do   = issue && x_store && !wb_valid;
+  wire [15:0] yx_inc     = {y, x} + 16'd1;
+  // TX: wrap in ring mode
+  wire [11:0] rx_cnt_inc = (rx_ring && rx_cnt + 12'd1 == rx_len12) ? 12'd0 : rx_cnt + 12'd1;
+  wire [11:0] tx_cnt_inc = (tx_ring && tx_cnt + 12'd1 == tx_len12) ? 12'd0 : tx_cnt + 12'd1;
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      rx_cnt <= 12'd0; rx_mark <= 12'd0; tx_cnt <= 12'd0; tx_mark <= 12'd0;
+      rx_wrapped <= 1'b0;
+      wb_valid <= 1'b0; wb_addr <= 11'd0; wb_data <= 8'd0;
+      pf_full <= 1'b0; pf_bad <= 1'b0; pf_q <= 8'd0;
+      ld_pend <= 1'b0; ld_valid <= 1'b0; rd_is_ld <= 1'b0; ld_addr <= 11'd0; ld_data <= 8'd0;
+    end else begin
+      // write buffer: drains when granted, fills from a PUSH or STORE (which
+      // only happen while it is empty)
+      if (mem_gnt && wb_valid) wb_valid <= 1'b0;
+      if (push_mem) begin
+        wb_valid <= 1'b1;
+        wb_addr  <= rx_addr;
+        wb_data  <= isr;
+      end else if (store_do) begin
+        wb_valid <= 1'b1;
+        wb_addr  <= yx_addr;
+        wb_data  <= ext_arg[1] ? osr : isr;
+      end
+      // RX buffer count and mark
+      if (buf_clr || rx_setup) begin
+        rx_cnt <= 12'd0; rx_mark <= 12'd0; rx_wrapped <= 1'b0;
+      end else begin
+        if (rx_discard)    rx_cnt <= rx_mark;
+        else if (push_mem) begin
+          rx_cnt <= rx_cnt_inc;
+          if (rx_cnt_inc == 12'd0) rx_wrapped <= 1'b1;
+        end
+        if (rx_commit && !rx_discard) rx_mark <= push_mem ? rx_cnt_inc : rx_cnt;
+      end
+      // TX buffer count, mark and prefetch
+      if (buf_clr || tx_setup) begin
+        tx_cnt <= 12'd0; tx_mark <= 12'd0;
+      end else begin
+        if (tx_flush)       tx_cnt <= tx_len12;
+        else if (tx_rewind) tx_cnt <= tx_mark;
+        else if (pull_mem)  tx_cnt <= tx_cnt_inc;
+        if (tx_flush)                       tx_mark <= tx_len12;
+        else if (tx_commit && !tx_rewind)   tx_mark <= pull_mem ? tx_cnt_inc : tx_cnt;
+      end
+      if (gnt_rd) rd_is_ld <= ld_pend;
+      pf_bad <= gnt_rd && !ld_pend && tx_change;  // a prefetch in flight is now stale
+      if (tx_change || pull_mem) pf_full <= 1'b0;
+      else if (pf_ret && !pf_bad) begin
+        pf_full <= 1'b1;
+        pf_q    <= mem_rdata;
+      end
+      // LOAD (a read returning for a dropped LOAD finds ld_pend clear: ignored)
+      if (sm_rst || ld_drop) begin
+        ld_pend <= 1'b0; ld_valid <= 1'b0;
+      end else begin
+        if (ld_start) begin
+          ld_pend  <= 1'b1;
+          ld_valid <= 1'b0;
+          ld_addr  <= yx_addr;
+        end
+        if (ld_ret) begin
+          ld_pend <= 1'b0;
+          if (!load_done) begin
+            ld_valid <= 1'b1;
+            ld_data  <= mem_rdata;
+          end
+        end
+        if (load_done) ld_valid <= 1'b0;
+      end
+    end
+  end
+
+  // DMASTAT (SMCFG 0xC6) reply: data byte i returns
+  //   0 {rx_wrapped, T, 2'b0, rx_cnt[11:8]}  1 rx_cnt[7:0]  2 rx_mark[11:8]  3 rx_mark[7:0]
+  //   4 tx_cnt[11:8]  5 tx_cnt[7:0]  6 tx_mark[11:8]  7 tx_mark[7:0]
+  reg [7:0] cfg_q;
+  always @(*) case (host_idx[2:0])
+    3'd0: cfg_q = {rx_wrapped, t_flag, 2'b00, rx_cnt[11:8]};
+    3'd1: cfg_q = rx_cnt[7:0];
+    3'd2: cfg_q = {4'd0, rx_mark[11:8]};
+    3'd3: cfg_q = rx_mark[7:0];
+    3'd4: cfg_q = {4'd0, tx_cnt[11:8]};
+    3'd5: cfg_q = tx_cnt[7:0];
+    3'd6: cfg_q = {4'd0, tx_mark[11:8]};
+    default: cfg_q = tx_mark[7:0];
+  endcase
+  assign cfg_rdata = cfg_q;
+
   wire wait_stall = (opcode == 3'b001) && !wait_cond;
-  wire pull_stall = (opcode == 3'b100) && push_pull_dir && !(flag_6 && !osr_empty)
+  wire pull_stall = is_pp && push_pull_dir && !(flag_6 && !osr_empty)
                     && tx_empty && flag_5;
-  wire push_stall = (opcode == 3'b100) && !push_pull_dir && !(flag_6 && !isr_full)
+  wire push_stall = is_pp && !push_pull_dir && !(flag_6 && !isr_full)
                     && rx_full && flag_5;
-  wire stall      = wait_stall || pull_stall || push_stall;
+  wire edge_stall = x_edge && !edge_cond;
+  wire any_stall  = x_any && (any_hit == 8'd0);
+  wire peek_stall = x_peek && tx_empty && !ext_arg[2];
+  // With T set these give up instead of stalling (see the timeout). LOAD and
+  // STORE only wait for the memory, a few cycles at most, so they never do.
+  wire wait_like  = wait_stall || pull_stall || push_stall || edge_stall || any_stall || peek_stall;
+  wire stall      = (wait_like && !t_flag) || load_stall || store_stall;
   // A random draw: IN RAND, or an instruction completing with jitter on (both
   // in one instruction: one draw, shared)
   assign rand_draw = issue && (((opcode == 3'b010) && (src_high == 3'b101)) ||
@@ -1310,9 +1678,11 @@ module pio_sm #(
   // SKIP cond (IRQ encoding with bits 7:5 = 111): skip the next instruction if
   //   0 Z  1 !Z  2 C (d >= s)  3 !C (d < s)  4 C && !Z (d > s)  5 !C || Z (d <= s)
   //   6 always  7 never
+  //   with bit 3 set instead, the timeout: [0] clear: T (it ran out), set: !T
   wire       is_skip  = (opcode == 3'b110) && instr_reg[7] && instr_reg[6] && instr_reg[5];
   reg        skip_cond;
-  always @(*) case (instr_reg[2:0])
+  always @(*) if (instr_reg[3]) skip_cond = instr_reg[0] ? !t_flag : t_flag;
+  else case (instr_reg[2:0])
     3'd0: skip_cond = flag_z;
     3'd1: skip_cond = !flag_z;
     3'd2: skip_cond = flag_c;
@@ -1373,7 +1743,7 @@ module pio_sm #(
                   else pc_d = pc_inc;
           3'b110: if (!instr_reg[7]) pc_d = pc_inc;                    // IRQ
                   else if (is_call)  pc_d = address;                   // CALL
-                  else if (is_skip)  pc_d = pc_inc + {4'd0, skip_cond}; // SKIP
+                  else if (is_skip)  pc_d = skip_cond ? pc_skip : pc_inc; // SKIP
                   else               {bank_d, pc_d} = link;            // RET
           default: pc_d = pc_inc;
         endcase
@@ -1393,6 +1763,9 @@ module pio_sm #(
     end else if (alu_do) begin
       flag_z <= alu_res == 8'd0;
       flag_c <= alu_c;
+    end else if (issue && x_match) begin  // MATCH: Z = a rule hit, C = one tripped
+      flag_z <= mt_hit != 4'd0;
+      flag_c <= mt_tripped;
     end
   end
 
@@ -1480,7 +1853,7 @@ module pio_sm #(
           osr_count <= (osr_count > in_count) ? (osr_count - in_count) : 4'd0;
         end
 
-        3'b100: begin // PUSH/PULL (the stalls: above)
+        3'b100: if (is_pp) begin // PUSH/PULL (the stalls: above)
           if (push_pull_dir) begin // PULL
             if (!(flag_6 && !osr_empty) && !tx_empty) begin
               osr       <= pull_data;
@@ -1492,7 +1865,32 @@ module pio_sm #(
               isr_count <= 4'd0;
             end
           end
-        end
+        end else if (!stall) case (ext_op)  // extension instructions (see is_ext)
+          X_ANY:   x <= any_hit;  // 0 if it timed out
+          X_TIME:  {y, x} <= tmr_val16;
+          X_MATCH: if (ext_arg[0]) begin
+            isr       <= 8'h00;
+            isr_count <= 4'd0;
+          end
+          X_LOAD: begin
+            if (ext_arg[1]) begin
+              isr       <= ld_byte;
+              isr_count <= 4'd8;
+            end else begin
+              osr       <= ld_byte;
+              osr_count <= 4'd8;
+            end
+            if (ext_arg[0]) {y, x} <= yx_inc;
+          end
+          X_STORE: if (ext_arg[0]) {y, x} <= yx_inc;
+          X_PEEK: if (!tx_empty) case (ext_arg[1:0])
+            2'd0: x <= pull_data;
+            2'd1: y <= pull_data;
+            2'd2: begin isr <= pull_data; isr_count <= 4'd8; end
+            default: begin osr <= pull_data; osr_count <= 4'd8; end
+          endcase
+          default: ;  // WAIT EDGE: nothing; TMO: the timeout block
+        endcase
 
         3'b101: begin //MOV
           case(dest)
@@ -1699,6 +2097,133 @@ module event_bus (
   endgenerate
   assign ch_full  = fifo_full;
   assign ch_empty = fifo_empty;
+
+endmodule
+
+
+// Shared data memory: 2048 bytes, used by all four state machines (their
+// RX / TX buffers, LOAD and STORE) and the host (MEM_ADDR / MEM_WRITE /
+// MEM_READ, 0x84-0x86). The ASIC (DMEM_SRAM) keeps it in one IHP single-port
+// SRAM macro, RM_IHPSG13_1P_1024x16: 1024 words of two bytes, a byte written
+// through the bit mask and read by its lane. Otherwise it is a behavioural
+// byte array with the same timing (simulation, FPGA); formal leaves the data
+// free (any byte read back), which covers every possible content.
+//
+// One access a cycle. The host goes first; the state machines share the
+// rest round robin, so each one waits at most three cycles. A read returns
+// one cycle after its grant (rvalid).
+//
+// Host side: MEM_ADDR sets haddr. MEM_WRITE bytes go into a one-byte write
+// buffer (written next cycle: the host goes first) at haddr, which counts
+// on. MEM_READ returns hbuf, a copy of the byte at haddr fetched ahead, and
+// counts on (mem_adv). hbuf is fetched again whenever haddr moves or anyone
+// writes that byte, so it is never stale; the SPI host's 64+ clocks per byte
+// leave plenty of time.
+module dmem (
+  input  wire        clk,
+  input  wire        rst_n,
+  input  wire  [3:0] req,       // per state machine k
+  input  wire  [3:0] we,
+  input  wire [43:0] addr,      // 11 bits per state machine
+  input  wire [31:0] wdata,
+  output wire  [3:0] gnt,
+  output reg   [3:0] rvalid,
+  output wire  [7:0] rdata,
+  // host
+  input  wire        host_data,
+  input  wire  [3:0] host_op,
+  input  wire  [3:0] host_arg,
+  input  wire  [7:0] host_byte,
+  input  wire  [7:0] host_hi,
+  input  wire        host_pair,
+  input  wire        mem_adv,   // MEM_READ took hbuf: on to the next byte
+  output wire  [7:0] hbuf_out
+);
+
+  localparam [3:0] CMD_MEM = 4'h8;  // 0x84 MEM_ADDR, 0x85 MEM_WRITE (0x86 MEM_READ: spi_host_if)
+  wire h_setaddr = host_data && (host_op == CMD_MEM) && (host_arg == 4'd4) && host_pair;
+  wire h_write   = host_data && (host_op == CMD_MEM) && (host_arg == 4'd5);
+
+  reg  [10:0] haddr;
+  reg         hw_valid;
+  reg  [10:0] hw_addr;
+  reg   [7:0] hw_data;
+  reg         hb_valid, hb_bad, h_rvalid;
+  reg   [7:0] hbuf;
+  assign hbuf_out = hbuf;
+
+  // ---- Arbiter ----
+  wire        h_req = hw_valid || (!hb_valid && !h_rvalid);
+  reg   [1:0] rr;                       // the state machine that goes first
+  wire  [7:0] rq2  = {req, req} >> rr;  // rq2[i]: state machine rr + i asks
+  wire  [1:0] pick = rq2[0] ? 2'd0 : rq2[1] ? 2'd1 : rq2[2] ? 2'd2 : 2'd3;
+  wire  [1:0] who  = rr + pick;
+  wire        sm_go = !h_req && (req != 4'd0);
+  assign gnt = sm_go ? (4'd1 << who) : 4'd0;
+
+  wire        a_we   = h_req ? hw_valid : we[who];
+  wire        a_re   = h_req ? !hw_valid : (sm_go && !we[who]);
+  wire [10:0] a_addr = h_req ? (hw_valid ? hw_addr : haddr) : addr[11*who +: 11];
+  wire  [7:0] a_din  = h_req ? hw_data : wdata[8*who +: 8];
+  wire        a_wr   = a_we && (h_req || sm_go);
+
+  // ---- Host pointer, write buffer and read-ahead ----
+  wire        h_move = h_setaddr || h_write || mem_adv;
+  // a write to the byte hbuf copies (from anyone) makes it stale too
+  wire        h_inval = h_move || (a_wr && a_addr == haddr);
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      rr <= 2'd0; rvalid <= 4'd0;
+      haddr <= 11'd0; hw_valid <= 1'b0; hw_addr <= 11'd0; hw_data <= 8'd0;
+      hb_valid <= 1'b0; hb_bad <= 1'b0; h_rvalid <= 1'b0; hbuf <= 8'd0;
+    end else begin
+      if (sm_go) rr <= who + 2'd1;
+      rvalid   <= (sm_go && !we[who]) ? (4'd1 << who) : 4'd0;
+      h_rvalid <= h_req && !hw_valid;
+      hb_bad   <= h_req && !hw_valid && h_inval;
+      if (h_req && hw_valid) hw_valid <= 1'b0;
+      if (h_write) begin
+        hw_valid <= 1'b1;
+        hw_addr  <= haddr;
+        hw_data  <= host_byte;
+      end
+      if (h_setaddr)                haddr <= {host_hi[2:0], host_byte};
+      else if (h_write || mem_adv)  haddr <= haddr + 11'd1;
+      if (h_inval) hb_valid <= 1'b0;
+      else if (h_rvalid && !hb_bad) begin
+        hb_valid <= 1'b1;
+        hbuf     <= rdata;
+      end
+    end
+  end
+
+  // ---- Storage ----
+`ifdef FORMAL
+  (* anyseq *) reg [7:0] f_rdata;
+  assign rdata = f_rdata;
+  wire _unused_dmem = &{a_re, a_din, 1'b0};
+`elsif DMEM_SRAM
+  reg         lane;  // the byte the last read wants
+  wire [15:0] dout;
+  always @(posedge clk) if (a_re) lane <= a_addr[0];
+  RM_IHPSG13_1P_1024x16_c2_bm_bist sram (
+    .A_CLK(clk), .A_MEN(1'b1), .A_WEN(a_wr), .A_REN(a_re), .A_ADDR(a_addr[10:1]),
+    .A_DIN({a_din, a_din}), .A_DLY(1'b1), .A_DOUT(dout),
+    .A_BM(a_addr[0] ? 16'hFF00 : 16'h00FF),
+    .A_BIST_CLK(1'b0), .A_BIST_EN(1'b0), .A_BIST_MEN(1'b0), .A_BIST_WEN(1'b0),
+    .A_BIST_REN(1'b0), .A_BIST_ADDR(10'd0), .A_BIST_DIN(16'd0), .A_BIST_BM(16'd0)
+  );
+  assign rdata = lane ? dout[15:8] : dout[7:0];
+`else
+  // Behavioural: registered read, held while not reading (the macro's timing)
+  reg [7:0] mem [0:2047];
+  reg [7:0] q;
+  always @(posedge clk) begin
+    if (a_wr) mem[a_addr] <= a_din;
+    if (a_re) q <= mem[a_addr];
+  end
+  assign rdata = q;
+`endif
 
 endmodule
 
@@ -1996,7 +2521,8 @@ endmodule
 //   0x60  CLKDIV*     {hi, lo}: the SM executes once every {hi, lo} + 1 clocks
 //   0x7s  AUX*        s = 0 random seed {hi, lo}; 1 RAND mask; 2 jitter mask; 3 timer
 //                     prescaler; 4 matcher {halt, IRQ on, IRQ flag[1:0]} (and clear
-//                     mt_seen); 8-B rule s-8: value, mask, {en, -, trip, chain, pos}.
+//                     mt_seen); 5 readback only; 6 timeout {hi, lo}; 7 timeout prescaler;
+//                     8-B rule s-8: value, mask, {en, -, trip, chain, pos}.
 //                     Each data byte returns {mt_seen, mt_hits} (see pio_sm)
 //   0x80  PINCFG      {pin3, pin2, pin1, pin0} pad modes, 2 bits each (see above)
 //   0x81  EVENT       {set, clear}: global event flags to set, then to clear (a set wins);
@@ -2005,6 +2531,10 @@ endmodule
 //                     returns {released[3:0], arrived[3:0]}
 //   0x83  CHAN        1 byte: byte channels to flush (bit c: channel c); returns
 //                     {full[3:0], empty[3:0]} of the four channels
+//   0x84  MEM_ADDR    {hi, lo}: the host's data memory address (11 bits)
+//   0x85  MEM_WRITE   data bytes into the data memory at the address, which counts on
+//   0x86  MEM_READ    each data byte returns the data memory byte at the address,
+//                     which counts on (dmem)
 //   0xB0  LINECFG*    2 bytes: line coder setup bits 7:0, then 11:8
 //   0xAs  CRC*        4 bytes, MSB first: s = 0 polynomial, 1 start value, 2 check value
 //                     (setup B: s = 4-6, 2 bytes); one setup per block, no reset
@@ -2016,7 +2546,13 @@ endmodule
 //   0xC2  INMAP*      3 bytes, LSB first: state machine pin i reads physical pin
 //                     map[3i+2:3i] (with PINCTL[4]; default identity)
 //   0xC3  ROUTE*      1 byte: [1:0] channel, [2] PUSH goes to it instead of the RX FIFO;
-//                     [5:4] channel, [6] PULL comes from it instead of the TX FIFO
+//                     [5:4] channel, [6] PULL comes from it instead of the TX FIFO;
+//                     [3] PUSH goes to the RX buffer, [7] PULL from the TX buffer
+//   0xC4  RXBUF*      4 bytes: base {hi, lo}, then {ring, -, len[10:8]}, len[7:0]
+//                     (length 0: 2048); restarts the buffer (pio_sm, data memory)
+//   0xC5  TXBUF*      the same for the TX buffer
+//   0xC6  DMASTAT     data byte i returns the buffers' counts and marks (pio_sm)
+//   0xC7  WRAP*       2 bytes: {enable, -, -, bottom[4:0]}, top[4:0]
 //   0xD0  OWNER       1 or 2 bytes: physical pin k is driven by state machine
 //                     {second[k], first[k]} (default 0: SM0); one byte clears the second
 //   0xEm  SELECT      m[k] SM k: the state machines * commands go to; a following
@@ -2043,6 +2579,9 @@ module spi_host_if (
   input  wire        rx_empty,
   input  wire  [7:0] rx_rdata,
   input  wire  [7:0] aux_rdata,  // AUX readback of the state machine STATUS reads
+  input  wire  [7:0] cfg_rdata,  // DMASTAT readback of the state machine STATUS reads
+  input  wire  [7:0] mem_rdata,  // MEM_READ: the data memory byte at the host's address
+  output reg         mem_adv,    // MEM_READ took it: on to the next byte
   output reg         imem_we,
   output reg   [4:0] imem_addr,
   output reg  [15:0] imem_wdata,
@@ -2086,6 +2625,7 @@ module spi_host_if (
   localparam CMD_AUX        = 4'h7;  // random source, jitter, timer, matcher
   localparam CMD_PINCFG     = 4'h8;
   localparam CMD_BITCLK     = 4'h9;  // arg {resync enable, pin}, then {hi, lo} bitdiv
+  localparam CMD_SMCFG      = 4'hC;
   localparam CMD_OWNER      = 4'hD;
   localparam CMD_SELECT     = 4'hE;
   localparam CMD_EXEC       = 4'hF;
@@ -2113,6 +2653,7 @@ module spi_host_if (
   reg       load_next;  // byte boundary: load tx_shift on the next sck fall
   reg       rx_slot;    // tx_shift holds a READ_RX byte not yet clocked out
   reg       rx_slot_valid;
+  reg       mem_slot;   // tx_shift holds a MEM_READ byte not yet clocked out
   reg       tx_ovf;
   reg       rx_udf;
   reg [3:0] cmd_arg;    // low nibble of the command byte
@@ -2122,10 +2663,13 @@ module spi_host_if (
   wire [7:0] rx_byte   = {rx_shift[6:0], mosi_q[1]};
   wire       byte_done = cs_active && sck_rise && (bit_cnt == 3'd7);
 
-  // Commands with {hi, lo} pairs: WRITE_IMEM, BITCLK, CLKDIV, EXEC, AUX seed (0x70)
+  // Commands with {hi, lo} pairs: WRITE_IMEM, BITCLK, CLKDIV, EXEC, AUX seed
+  // (0x70) and timeout (0x76), MEM_ADDR (0x84)
   wire       paired    = (cmd_op == CMD_WRITE_IMEM) || (cmd_op == CMD_WRITE_IMEM_HI) ||
                          (cmd_op == CMD_BITCLK) || (cmd_op == CMD_CLKDIV) ||
-                         (cmd_op == CMD_EXEC) || (cmd_op == CMD_AUX && cmd_arg == 4'd0);
+                         (cmd_op == CMD_EXEC) ||
+                         (cmd_op == CMD_AUX && (cmd_arg == 4'd0 || cmd_arg == 4'd6)) ||
+                         (cmd_op == CMD_PINCFG && cmd_arg == 4'd4);
   assign host_cmd  = byte_done && !have_cmd;
   assign host_data = byte_done && have_cmd;
   assign host_op   = have_cmd ? cmd_op  : rx_byte[7:4];
@@ -2162,6 +2706,8 @@ module spi_host_if (
       load_next     <= 0;
       rx_slot       <= 0;
       rx_slot_valid <= 0;
+      mem_slot      <= 0;
+      mem_adv       <= 0;
       tx_ovf        <= 0;
       rx_udf        <= 0;
       cmd_arg       <= 0;
@@ -2195,6 +2741,7 @@ module spi_host_if (
       imem_we  <= 1'b0;
       tx_wr_en <= 1'b0;
       rx_rd_en <= 1'b0;
+      mem_adv  <= 1'b0;
 
       if (!cs_active) begin
         bit_cnt   <= 0;
@@ -2202,6 +2749,7 @@ module spi_host_if (
         hi_valid  <= 0;
         load_next <= 0;
         rx_slot   <= 0;
+        mem_slot  <= 0;
       end else if (cs_start) begin
         tx_shift <= status;
       end else begin
@@ -2214,6 +2762,10 @@ module spi_host_if (
             if (rx_slot_valid) rx_rd_en <= 1'b1;
             else               rx_udf   <= 1'b1;
             rx_slot <= 1'b0;
+          end
+          if (mem_slot) begin  // the same for a MEM_READ byte
+            mem_adv  <= 1'b1;
+            mem_slot <= 1'b0;
           end
         end
 
@@ -2285,6 +2837,11 @@ module spi_host_if (
               tx_shift <= irq;
             end else if (have_cmd && cmd_op == CMD_AUX) begin
               tx_shift <= aux_rdata;
+            end else if (have_cmd && cmd_op == CMD_PINCFG && cmd_arg == 4'd6) begin
+              tx_shift <= mem_rdata;  // MEM_READ
+              mem_slot <= 1'b1;
+            end else if (have_cmd && cmd_op == CMD_SMCFG && cmd_arg == 4'd6) begin
+              tx_shift <= cfg_rdata;  // DMASTAT
             end else if (have_cmd && cmd_op == CMD_PINCFG) begin
               tx_shift <= (cmd_arg == 4'd1) ? ev :
                           (cmd_arg == 4'd2) ? {sync_released, sync_arrived} :

@@ -26,6 +26,11 @@ ALU_OPS = ["ADD", "SUB", "AND", "OR", "XOR", "CMP", "INC", "DEC"]
 ALU_FORMS = ["X,Y", "Y,X", "X,ISR", "X,OSR"]   # binary: d = d op s
 ALU_TARGETS = ["X", "Y", "ISR", "OSR"]         # INC / DEC
 SKIP_CONDS = ["Z", "!Z", "C", "!C", "GT", "LE", "ALWAYS", "NEVER"]
+SKIP_TMO = ["T", "!T"]  # SKIP with bit 3 set: the timeout
+# Extension instructions: PUSH / PULL encoding with bit 4 set, [7:5] op, [3:0] arg
+EXT_OPS = ["WAIT_EDGE", "WAIT_ANY", "TMO", "TIME16", "MATCH", "LOAD", "STORE", "PEEK"]
+ANY_SRCS = ["EV", "PINS_HI", "PINS_LO", "IRQ"]
+DMEM_SIZE = 2048
 
 FIFO_DEPTH = 16
 
@@ -64,6 +69,13 @@ DEVIATIONS = [
     "The LFSR moves 8 steps per draw (IN RAND, or an instruction completing with jitter on), "
     "not per cycle, so the k-th draw after seeding doesn't depend on timing",
     "The matcher checks every pushed byte against 4 rules and can set an IRQ flag or halt",
+    "PUSH / PULL with bit 4 set are extension instructions: WAIT EDGE, WAIT ANY, TMO, TIME16, "
+    "MATCH, LOAD, STORE, PEEK (RP2040: bits 4:0 are 0)",
+    "A 2 KB data memory shared by the state machines and the host: ROUTE can send PUSH / PULL to a "
+    "buffer in it (RX / TX buffer, with marks like FIFO transactions), and LOAD / STORE reach any byte",
+    "WRAP is a host register (SMCFG 0xC7), not part of the program",
+    "The timeout (TMO) makes stalling instructions give up once it runs out; SKIP T / NT test it",
+    "The timer counts to 65535; IN TIMER reads it as 255 past 255, TIME16 all 16 bits",
 ]
 
 LFSR_RESET = 0xACE1
@@ -165,6 +177,20 @@ def disasm(instr):
         return f"IN {IN_SRCS[sel]}, {low}{suffix}"
     if op == OP_OUT:
         return f"OUT {OUT_DESTS[sel]}, {low}{suffix}"
+    if op == OP_PUSH and low & 16:
+        arg = low & 15
+        if sel == 0:
+            return f"WAIT EDGE {'rise' if arg & 8 else 'fall'} {arg & 7}{suffix}"
+        if sel == 1:
+            return f"WAIT ANY {ANY_SRCS[arg & 3]}{' clear' if arg & 4 else ''}{suffix}"
+        if sel == 2:
+            return f"TMO {arg & 1}{suffix}"
+        if sel in (5, 6):
+            reg = ("ISR" if arg & 2 else "OSR") if sel == 5 else ("OSR" if arg & 2 else "ISR")
+            return f"{EXT_OPS[sel]} {reg}{', ++' if arg & 1 else ''}{suffix}"
+        if sel == 7:
+            return f"PEEK {['X', 'Y', 'ISR', 'OSR'][arg & 3]}{' nb' if arg & 4 else ''}{suffix}"
+        return f"{EXT_OPS[sel]}{' clear' if sel == 4 and arg & 1 else ''}{suffix}"
     if op == OP_PUSH:
         dir_ = "PULL" if (instr >> 7) & 1 else "PUSH"
         iff = (instr >> 6) & 1
@@ -195,7 +221,10 @@ def disasm(instr):
     if op == OP_IRQ:
         if (instr >> 7) & 1:
             if (instr >> 6) & 1:
-                return f"SKIP {SKIP_CONDS[low & 7]}{suffix}" if (instr >> 5) & 1 else f"RET{suffix}"
+                if (instr >> 5) & 1:
+                    cond = SKIP_TMO[low & 1] if low & 8 else SKIP_CONDS[low & 7]
+                    return f"SKIP {cond}{suffix}"
+                return f"RET{suffix}"
             return f"CALL {low}{suffix}"
         name = f"EV {low & 7}" if low & 16 else f"{low & 3}"
         return f"IRQ {'CLEAR' if (instr >> 6) & 1 else 'SET'} {name}{suffix}"
@@ -329,6 +358,30 @@ class PioState:
     ev: int = 0
     sync_arr: int = 0
     sync_rel: int = 0
+    # WAIT EDGE: the pins the last state machine cycle saw; the timeout
+    edge_last: int = 0
+    tmo_on: int = 0
+    t_flag: int = 0
+    tmo_cnt: int = 0
+    tmo_pc: int = 0
+    # Data memory client: RX / TX buffers, write buffer, TX prefetch, LOAD
+    rx_cnt: int = 0
+    rx_mark: int = 0
+    rx_wrapped: int = 0
+    tx_cnt: int = 0
+    tx_mark: int = 0
+    wb_valid: int = 0
+    wb_addr: int = 0
+    wb_data: int = 0
+    pf_full: int = 0
+    pf_bad: int = 0
+    pf_q: int = 0
+    ld_pend: int = 0
+    ld_valid: int = 0
+    rd_is_ld: int = 0
+    ld_addr: int = 0
+    ld_data: int = 0
+    mem_rv: int = 0   # dmem: the read granted last cycle returns now
 
     def diff(self, other):
         return [
@@ -339,6 +392,74 @@ class PioState:
 
     def __str__(self):
         return " ".join(f"{f.name}={getattr(self, f.name):#04x}" for f in fields(self))
+
+
+class Dmem:
+    """The shared data memory's host side and storage (dmem in the RTL): the
+    host's address, write buffer and read-ahead copy, which go before the
+    state machines, and the registered read data. The model runs SM0 alone."""
+
+    def __init__(self):
+        self.mem = [0] * DMEM_SIZE
+        self.reset()
+
+    def reset(self):  # registers only: the memory keeps its contents
+        self.haddr = self.hw_addr = self.hw_data = self.hbuf = 0
+        self.hw_valid = self.hb_valid = self.hb_bad = self.h_rv = 0
+        self.q = 0
+        self._ev = {}
+
+    def h_req(self):
+        return bool(self.hw_valid or (not self.hb_valid and not self.h_rv))
+
+    def host_set_addr(self, a):
+        """MEM_ADDR (takes effect at the end of this cycle, like the RTL)."""
+        self._ev["addr"] = a & 0x7FF
+
+    def host_write(self, v):
+        """One MEM_WRITE byte."""
+        self._ev["write"] = v & 0xFF
+
+    def host_read(self):
+        """One MEM_READ byte: the read-ahead copy, then on to the next address."""
+        self._ev["adv"] = True
+        return self.hbuf if self.hb_valid else None
+
+    def update(self, sm_req, sm_we, sm_addr, sm_wdata):
+        """One clock edge. Returns (sm granted, sm read granted)."""
+        h_req = self.h_req()
+        sm_go = (not h_req) and sm_req
+        if h_req:
+            a_we, a_re = bool(self.hw_valid), not self.hw_valid
+            a_addr = self.hw_addr if self.hw_valid else self.haddr
+            a_din = self.hw_data
+        else:
+            a_we, a_re, a_addr, a_din = sm_we, sm_go and not sm_we, sm_addr, sm_wdata
+        a_wr = a_we and (h_req or sm_go)
+        ev = self._ev
+        h_move = bool(ev)
+        h_inval = h_move or (a_wr and a_addr == self.haddr)
+        h_rv_new = int(h_req and not self.hw_valid)
+        hb_bad_new = int(h_req and not self.hw_valid and h_inval)
+        if h_req and self.hw_valid:
+            self.hw_valid = 0
+        if "write" in ev:
+            self.hw_valid, self.hw_addr, self.hw_data = 1, self.haddr, ev["write"]
+        if "addr" in ev:
+            self.haddr = ev["addr"]
+        elif "write" in ev or "adv" in ev:
+            self.haddr = (self.haddr + 1) & 0x7FF
+        if h_inval:
+            self.hb_valid = 0
+        elif self.h_rv and not self.hb_bad:
+            self.hb_valid, self.hbuf = 1, self.q
+        q = self.mem[a_addr] if a_re else self.q
+        if a_wr:
+            self.mem[a_addr] = a_din & 0xFF
+        self.q = q
+        self.h_rv, self.hb_bad = h_rv_new, hb_bad_new
+        self._ev = {}
+        return sm_go, sm_go and not sm_we
 
 
 @dataclass
@@ -366,6 +487,18 @@ class PioModel:
     mt_rcfg: int = 0   # rule r: bits 7r+6:7r = {enable, trip, chain, pos[3:0]}
     side_pin: int = 1    # PINCTL[2:0]
     sync_mask: int = 0   # SYNC: barrier mask (the model runs SM0; the others never arrive)
+    route: int = 0       # ROUTE: the model has bits 3 (PUSH to RX buffer) and 7 (PULL from TX buffer)
+    rx_base: int = 0     # RXBUF / TXBUF: base, length (0: 2048), ring
+    rx_len: int = 0
+    rx_ring: int = 0
+    tx_base: int = 0
+    tx_len: int = 0
+    tx_ring: int = 0
+    wrap_en: int = 0     # WRAP
+    wrap_bot: int = 0
+    wrap_top: int = 31
+    tmo_lim: int = 0     # timeout: ticks, and 2^tmo_pre cycles a tick
+    tmo_pre: int = 0
     running: bool = True
     state: PioState = field(default_factory=PioState)
     imem: list = field(default_factory=list)  # all eight banks: 8 * imem_depth words
@@ -374,6 +507,7 @@ class PioModel:
     rx_fifo: Fifo = field(default_factory=Fifo)
     # Input synchronizer, newest first: the SM reads the last stage
     sync: list = field(default_factory=lambda: [SYNC_RESET] * SYNC_STAGES)
+    dmem: Dmem = field(default_factory=Dmem)
 
     def __post_init__(self):
         if not self.imem:
@@ -385,6 +519,7 @@ class PioModel:
         self.sync = [SYNC_RESET] * SYNC_STAGES
         self.tx_fifo.clear()
         self.rx_fifo.clear()
+        self.dmem.reset()
 
     def load(self, program, bank=0):
         for addr, word in enumerate(program):
@@ -399,12 +534,145 @@ class PioModel:
         return self.rx_fifo.read(wr_hold=self.txn)
 
     @property
+    def route_push_mem(self):
+        return bool(self.route >> 3 & 1)
+
+    @property
+    def route_pull_mem(self):
+        return bool(self.route >> 7 & 1)
+
+    @property
+    def rx_len12(self):
+        return self.rx_len or DMEM_SIZE
+
+    @property
+    def tx_len12(self):
+        return self.tx_len or DMEM_SIZE
+
+    @property
     def tx_empty(self):
+        """What the program sees: the TX buffer's byte read ahead, or the TX FIFO."""
+        if self.route_pull_mem:
+            return not self.state.pf_full
         return self.tx_fifo.empty()
 
     @property
     def rx_full(self):
+        """What the program sees: the RX buffer (and its write buffer), or the RX FIFO."""
+        if self.route_push_mem:
+            s = self.state
+            return bool(s.wb_valid or (not self.rx_ring and s.rx_cnt == self.rx_len12))
         return self.rx_fifo.full()
+
+    def _pull_byte(self):
+        return self.state.pf_q if self.route_pull_mem else self.tx_fifo.peek()
+
+    def _pc_next(self, p):
+        """The word after p: WRAP takes wrap_top to wrap_bot."""
+        if self.wrap_en and p == self.wrap_top:
+            return self.wrap_bot
+        return (p + 1) & (self.imem_depth - 1)
+
+    def setup_rxbuf(self, base, length, ring=False):
+        """Host RXBUF (in effect at once: call it between steps, as after a reset)."""
+        self.rx_base, self.rx_len, self.rx_ring = base & 0x7FF, length % DMEM_SIZE, int(ring)
+        s = self.state
+        s.rx_cnt = s.rx_mark = s.rx_wrapped = 0
+
+    def setup_txbuf(self, base, length, ring=False):
+        """Host TXBUF (in effect at once: call it between steps, with no read
+        ahead in flight, as after a reset)."""
+        self.tx_base, self.tx_len, self.tx_ring = base & 0x7FF, length % DMEM_SIZE, int(ring)
+        s = self.state
+        s.tx_cnt = s.tx_mark = s.pf_full = 0
+
+    def _mem_comb(self):
+        """The state machine's request this cycle, from registered state."""
+        s = self.state
+        want_pf = self.route_pull_mem and not s.pf_full and s.tx_cnt != self.tx_len12
+        req = bool(s.wb_valid or (not s.mem_rv and (s.ld_pend or want_pf)))
+        we = bool(s.wb_valid)
+        if we:
+            addr = s.wb_addr
+        elif s.ld_pend:
+            addr = s.ld_addr
+        else:
+            addr = (self.tx_base + s.tx_cnt) & 0x7FF
+        return req, we, addr
+
+    def _mem_update(self, pre, req, we, addr):
+        """End of a clock cycle: the memory client's registers (from the values
+        at the start of the cycle, pre, and this cycle's events) and dmem."""
+        s, d, e = self.state, self.dmem, self._mev
+        gnt, gnt_rd = d.update(req, we, addr, pre.wb_data)
+        q = self._q_before
+        if gnt and pre.wb_valid:
+            s.wb_valid = 0
+        if e.get("push_mem"):
+            s.wb_valid, s.wb_addr, s.wb_data = 1, (self.rx_base + pre.rx_cnt) & 0x7FF, pre.isr
+        elif "store" in e:
+            s.wb_valid = 1
+            s.wb_addr, s.wb_data = e["store"]
+        # RX buffer
+        rx_inc = 0 if (self.rx_ring and pre.rx_cnt + 1 == self.rx_len12) else pre.rx_cnt + 1
+        if e.get("rx_discard"):
+            s.rx_cnt = pre.rx_mark
+        elif e.get("push_mem"):
+            s.rx_cnt = rx_inc
+            if rx_inc == 0:
+                s.rx_wrapped = 1
+        if e.get("rx_commit") and not e.get("rx_discard"):
+            s.rx_mark = rx_inc if e.get("push_mem") else pre.rx_cnt
+        # TX buffer
+        tx_inc = 0 if (self.tx_ring and pre.tx_cnt + 1 == self.tx_len12) else pre.tx_cnt + 1
+        if e.get("tx_flush"):
+            s.tx_cnt = s.tx_mark = self.tx_len12
+        else:
+            if e.get("tx_rewind"):
+                s.tx_cnt = pre.tx_mark
+            elif e.get("pull_mem"):
+                s.tx_cnt = tx_inc
+            if e.get("tx_commit") and not e.get("tx_rewind"):
+                s.tx_mark = tx_inc if e.get("pull_mem") else pre.tx_cnt
+        tx_change = bool(e.get("tx_rewind") or e.get("tx_flush"))
+        if gnt_rd:
+            s.rd_is_ld = pre.ld_pend
+        s.pf_bad = int(gnt_rd and not pre.ld_pend and tx_change)
+        pf_ret = pre.mem_rv and not pre.rd_is_ld
+        if tx_change or e.get("pull_mem"):
+            s.pf_full = 0
+        elif pf_ret and not pre.pf_bad:
+            s.pf_full, s.pf_q = 1, q
+            self.coverage[("DMEM", "prefetch")] += 1
+        # LOAD
+        ld_ret = pre.mem_rv and pre.rd_is_ld and pre.ld_pend
+        if e.get("ld_drop"):
+            s.ld_pend = s.ld_valid = 0
+        else:
+            if "ld_start" in e:
+                s.ld_pend, s.ld_valid, s.ld_addr = 1, 0, e["ld_start"]
+            if ld_ret:
+                s.ld_pend = 0
+                if not e.get("load_done"):
+                    s.ld_valid, s.ld_data = 1, q
+            if e.get("load_done"):
+                s.ld_valid = 0
+        s.mem_rv = int(gnt_rd)
+
+    def _tmo_update(self, pre):
+        """End of a state machine cycle (running): the timeout."""
+        s = self.state
+        if self._tmo_set is not None:
+            s.tmo_on, s.t_flag, s.tmo_cnt, s.tmo_pc = self._tmo_set, 0, self.tmo_lim, 0
+        elif pre.tmo_on:
+            s.tmo_pc = (pre.tmo_pc + 1) & 0x7F
+            low = 0x7F >> (7 - self.tmo_pre)
+            if (pre.tmo_pc & low) == low:
+                if pre.tmo_cnt <= 1:
+                    s.tmo_on, s.t_flag, s.tmo_cnt = 0, 1, 0
+                    self.coverage[("TMO", "expired")] += 1
+                else:
+                    s.tmo_cnt = pre.tmo_cnt - 1
 
     @property
     def pc_addr(self):
@@ -579,8 +847,9 @@ class PioModel:
         go = mask != 0 and ((s.sync_arr | ~mask) & 0xF) == 0xF
         arr = (s.sync_arr & ~mask) if go else s.sync_arr
         rel = (s.sync_rel | (s.sync_arr & mask)) if go else s.sync_rel
-        s.sync_arr = (arr | (self._arrive & ~s.sync_rel)) & 1
-        s.sync_rel = (rel & ~self._take) & 1
+        # a timed-out WAIT SYNC leaves the barrier (as a reset of SM0 would)
+        s.sync_arr = (arr | (self._arrive & ~s.sync_rel)) & 1 & ~self._leave
+        s.sync_rel = (rel & ~self._take) & 1 & ~self._leave
 
     def step(self, ui_in, uio7=0, pads=None):
         """Execute one clock edge with `ui_in` and the pads sampled at that edge.
@@ -597,14 +866,22 @@ class PioModel:
         ui_in = pins_in(s, synced_ui, synced_pads, self.pincfg)
         instr = self.current_instr()
         self._crc_fed = False
-        self._arrive = self._take = 0
+        self._arrive = self._take = self._leave = 0
+        self._mev = {}        # data memory events of this cycle
+        self._tmo_set = None  # TMO issued: 1 arm, 0 disarm
+        pre = replace(s)      # the registers at the start of the cycle
+        mreq = self._mem_comb()
+        self._q_before = self.dmem.q
         if not self.running:  # halted: nothing runs, nothing counts
             self._end_cycle()
+            self._mem_update(pre, *mreq)
+            s.edge_last = ui_in  # (followed while halted)
             return instr
         # random source and timer: the instruction sees this cycle's values
         low = 0x7F >> (7 - self.tmr_pre)
         tick = (s.tmr_cnt & low) == low
-        self._tmr_val = 0xFF if s.tmr == 0xFF else s.tmr + tick
+        self._tmr_val16 = 0xFFFF if s.tmr == 0xFFFF else s.tmr + tick
+        self._tmr_val = min(0xFF, self._tmr_val16)
         self._tmr_read = False
         self._rand = s.lfsr & self.rand_mask & 0xFF
         self._jit = (s.lfsr >> 8) & self.jit_mask & 7
@@ -622,12 +899,15 @@ class PioModel:
             self._end_cycle()
             self.tx_fifo.settle(rd_hold=self.txn, wr_hold=False)
             self.rx_fifo.settle(rd_hold=False, wr_hold=self.txn)
+            self._mem_update(pre, *mreq)
+            self._tmo_update(pre)
+            s.edge_last = ui_in
             if self._draw:
                 s.lfsr = lfsr_draw(s.lfsr)
             if self._tmr_read:
                 s.tmr = s.tmr_cnt = 0
             else:
-                s.tmr, s.tmr_cnt = self._tmr_val, (s.tmr_cnt + 1) & 0x7F
+                s.tmr, s.tmr_cnt = self._tmr_val16, (s.tmr_cnt + 1) & 0x7F
             if self._halt:
                 self.running = False
 
@@ -664,6 +944,107 @@ class PioModel:
             if self.mt_cfg & 8:
                 self._halt = True
                 self.coverage[("MATCH", "halt")] += 1
+        return hit, trip
+
+    def _ext(self, instr, xop, ui_in, next_pc):
+        """An extension instruction (PUSH / PULL encoding, bit 4 set). Returns
+        True if it stalls. While the timeout's T is set, the ones that wait
+        give up instead (without their effect)."""
+        s, arg = self.state, instr & 0xF
+        name = EXT_OPS[xop]
+
+        def wait_or_give_up(cond):
+            if cond:
+                s.pc = next_pc
+                self.coverage[("EXT", name, "release")] += 1
+                return False
+            if s.t_flag:
+                s.pc = next_pc
+                self.coverage[("EXT", name, "timeout")] += 1
+                return False
+            self.coverage[("EXT", name, "stall")] += 1
+            return True
+
+        if xop == 0:  # WAIT EDGE
+            pin, pol = arg & 7, arg >> 3 & 1
+            return wait_or_give_up((ui_in >> pin & 1) == pol and (s.edge_last >> pin & 1) != pol)
+        if xop == 1:  # WAIT ANY: X = the source bits in the mask X
+            src = [s.ev, ui_in, ~ui_in & 0xFF, s.irq][arg & 3]
+            hit = src & s.x
+            self.coverage[("WAIT_ANY", ANY_SRCS[arg & 3])] += 1
+            if not hit and not s.t_flag:
+                self.coverage[("EXT", name, "stall")] += 1
+                return True
+            if hit and arg & 4:  # clear the flags that fired
+                if arg & 3 == 0:
+                    s.ev &= ~hit
+                elif arg & 3 == 3:
+                    s.irq &= ~hit
+            self.coverage[("EXT", name, "release" if hit else "timeout")] += 1
+            s.x = hit
+            s.pc = next_pc
+            return False
+        if xop == 2:  # TMO
+            self._tmo_set = arg & 1
+            self.coverage[("EXT", name, "arm" if arg & 1 else "disarm")] += 1
+        elif xop == 3:  # TIME16: {Y, X} = the timer, which restarts
+            s.x, s.y = self._tmr_val16 & 0xFF, self._tmr_val16 >> 8
+            self._tmr_read = True
+            self.coverage[("EXT", name, "wide" if self._tmr_val16 > 0xFF else "narrow")] += 1
+        elif xop == 4:  # MATCH: the matcher on ISR, no push
+            hit, trip = self._match(s.isr)
+            s.flag_z, s.flag_c = int(hit != 0), int(trip != 0)
+            if arg & 1:
+                s.isr = s.isr_count = 0
+            self.coverage[("EXT", name, "hit" if hit else "miss")] += 1
+        elif xop == 5:  # LOAD
+            cur = ((s.y & 7) << 8) | s.x
+            ld_ret = s.mem_rv and s.rd_is_ld and s.ld_pend
+            if not (s.ld_addr == cur and (s.ld_valid or ld_ret)):
+                if not s.ld_pend:
+                    self._mev["ld_start"] = cur
+                self.coverage[("EXT", name, "stall")] += 1
+                return True  # (never gives up: the memory always answers)
+            byte = s.ld_data if s.ld_valid else self._q_before
+            if arg & 2:
+                s.isr, s.isr_count = byte, 8
+            else:
+                s.osr, s.osr_count = byte, 8
+            if arg & 1:
+                s.x, s.y = self._yx_inc()
+            self._mev["load_done"] = True
+            self.coverage[("EXT", name, "valid" if s.ld_valid else "bypass")] += 1
+        elif xop == 6:  # STORE
+            if s.wb_valid:
+                self.coverage[("EXT", name, "stall")] += 1
+                return True
+            self._mev["store"] = (((s.y & 7) << 8) | s.x, s.osr if arg & 2 else s.isr)
+            if arg & 1:
+                s.x, s.y = self._yx_inc()
+            self.coverage[("EXT", name, "done")] += 1
+        else:  # PEEK: the byte the next PULL takes, which stays
+            if self.tx_empty:
+                if arg & 4:  # non-blocking
+                    self.coverage[("EXT", name, "empty")] += 1
+                    s.pc = next_pc
+                    return False
+                return wait_or_give_up(False)
+            v = self._pull_byte()
+            if arg & 3 == 0:
+                s.x = v
+            elif arg & 3 == 1:
+                s.y = v
+            elif arg & 3 == 2:
+                s.isr, s.isr_count = v, 8
+            else:
+                s.osr, s.osr_count = v, 8
+            self.coverage[("EXT", name, "release")] += 1
+        s.pc = next_pc
+        return False
+
+    def _yx_inc(self):
+        v = ((self.state.y << 8) | self.state.x) + 1
+        return v & 0xFF, (v >> 8) & 0xFF
 
     def _alu(self, instr):
         s = self.state
@@ -707,7 +1088,11 @@ class PioModel:
         count = shift_count(instr)
         mask = 0xFF >> (8 - count)
         pc_mask = self.imem_depth - 1  # RTL PC is just wide enough for IMEM, so it wraps
-        next_pc = (s.pc + 1) & pc_mask
+        next_pc = self._pc_next(s.pc)  # (WRAP)
+        if self.wrap_en and s.pc == self.wrap_top:
+            self.coverage[("WRAP", "wrapped")] += 1
+        if not (op == OP_PUSH and (instr >> 4) & 1 and sel == 5):
+            self._mev["ld_drop"] = True  # anything but LOAD drops a LOAD in progress
 
         if op == OP_JMP:
             if sel == 0:
@@ -752,6 +1137,8 @@ class PioModel:
                 done = bool(s.sync_rel)
                 if done:
                     self._take = 1
+                elif s.t_flag:  # timed out: leaves the barrier
+                    self._leave = 1
                 else:
                     self._arrive = 1
                 self.coverage[("WAIT_SYNC", "release" if done else "stall")] += 1
@@ -760,6 +1147,9 @@ class PioModel:
             self.coverage[("WAIT", f"pol{pol}", "release" if done else "stall")] += 1
             if done:
                 s.pc = next_pc
+            elif s.t_flag:  # the timeout ran out: go on without waiting
+                s.pc = next_pc
+                self.coverage[("TMO", "abort_wait")] += 1
             else:
                 stalled = True
 
@@ -806,6 +1196,9 @@ class PioModel:
             self.coverage[("OUT", OUT_DESTS[sel])] += 1
             self.coverage[("OUT_COUNT", count)] += 1
 
+        elif op == OP_PUSH and (instr >> 4) & 1:
+            stalled = self._ext(instr, sel, ui_in, next_pc)
+
         elif op == OP_PUSH:
             is_pull = (instr >> 7) & 1
             flag_6 = (instr >> 6) & 1
@@ -818,9 +1211,18 @@ class PioModel:
                     if not blk:
                         s.pc = next_pc
                         self.coverage[("PULL", "empty_skip")] += 1
+                    elif s.t_flag:
+                        s.pc = next_pc
+                        self.coverage[("TMO", "abort_pull")] += 1
                     else:
                         stalled = True
                         self.coverage[("PULL", "empty_stall")] += 1
+                elif self.route_pull_mem:
+                    s.osr = s.pf_q
+                    s.osr_count = 8
+                    s.pc = next_pc
+                    self._mev["pull_mem"] = True
+                    self.coverage[("DMEM", "pull")] += 1
                 else:
                     s.osr = self.tx_fifo.read()
                     s.osr_count = 8
@@ -837,9 +1239,20 @@ class PioModel:
                     if not blk:
                         s.pc = next_pc
                         self.coverage[("PUSH", "full_skip")] += 1
+                    elif s.t_flag:
+                        s.pc = next_pc
+                        self.coverage[("TMO", "abort_push")] += 1
                     else:
                         stalled = True
                         self.coverage[("PUSH", "full_stall")] += 1
+                elif self.route_push_mem:
+                    self._mev["push_mem"] = True  # the write buffer takes ISR (as it was)
+                    if self.rx_ring and s.rx_cnt + 1 == self.rx_len12:
+                        self.coverage[("DMEM", "rx_wrap")] += 1
+                    s.isr = 0
+                    s.isr_count = 0
+                    s.pc = next_pc
+                    self.coverage[("DMEM", "push")] += 1
                 else:
                     self.rx_fifo.write(s.isr & 0xFF)
                     s.isr = 0
@@ -909,6 +1322,10 @@ class PioModel:
             elif sel == 4:
                 s.pins_oe = low
             elif sel == 6:  # FIFO transactions: RX commit / discard, TX commit / rewind; TX flush
+                # the memory buffers' marks are always on
+                for bit, name in enumerate(("rx_commit", "rx_discard", "tx_commit", "tx_rewind", "tx_flush")):
+                    if low >> bit & 1:
+                        self._mev[name] = True
                 if low & 16:
                     self.tx_fifo.rd = self.tx_fifo.rd_mark = self.tx_fifo.wr
                 if self.txn:
@@ -930,9 +1347,13 @@ class PioModel:
         elif (instr >> 7) & 1:  # CALL / RET / SKIP
             if (instr >> 6) & 1 and (instr >> 5) & 1:
                 z, c = s.flag_z, s.flag_c
-                skip = [z, not z, c, not c, c and not z, (not c) or z, True, False][low & 7]
-                s.pc = (next_pc + (1 if skip else 0)) & pc_mask
-                self.coverage[("SKIP", SKIP_CONDS[low & 7])] += 1
+                if low & 8:  # the timeout: [0] clear T, set !T
+                    skip = (not s.t_flag) if low & 1 else bool(s.t_flag)
+                    self.coverage[("SKIP", SKIP_TMO[low & 1])] += 1
+                else:
+                    skip = [z, not z, c, not c, c and not z, (not c) or z, True, False][low & 7]
+                    self.coverage[("SKIP", SKIP_CONDS[low & 7])] += 1
+                s.pc = self._pc_next(next_pc) if skip else next_pc
                 self.coverage[("SKIP", "skip" if skip else "next")] += 1
             elif (instr >> 6) & 1:
                 s.bank, s.pc = s.link >> 5 & 7, s.link & 0x1F
@@ -970,8 +1391,23 @@ class PioModel:
         return instr
 
 
-def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov_pc=True):
+def coverage_goals(include_unimplemented=False, include_out_pc=True, include_mov_pc=True,
+                   include_ext=False):
     goals = set()
+    if include_ext:  # extension instructions, data memory, timeout, WRAP (looping programs)
+        goals |= {("EXT", "WAIT_EDGE", o) for o in ("release", "stall", "timeout")}
+        goals |= {("EXT", "WAIT_ANY", o) for o in ("release", "stall", "timeout")}
+        goals |= {("WAIT_ANY", src) for src in ANY_SRCS}
+        goals |= {("EXT", "TMO", o) for o in ("arm", "disarm")} | {("EXT", "TIME16", "narrow")}
+        goals |= {("EXT", "MATCH", o) for o in ("hit", "miss")}
+        goals |= {("EXT", "LOAD", o) for o in ("stall", "bypass")}
+        goals |= {("EXT", "STORE", o) for o in ("done", "stall")}
+        # (PEEK / PUSH / PULL giving up on a timeout depend on the buffer setup:
+        # test_dmem.py checks them)
+        goals |= {("EXT", "PEEK", o) for o in ("release", "stall", "empty")}
+        goals |= {("TMO", o) for o in ("expired", "abort_wait")}
+        goals |= {("DMEM", o) for o in ("push", "pull", "prefetch", "rx_wrap")}
+        goals |= {("SKIP", c) for c in SKIP_TMO} | {("WRAP", "wrapped")}
     for cond in ["ALWAYS"] + JMP_CONDS[1:]:
         outcomes = ["taken"] if cond == "ALWAYS" else ["taken", "not_taken"]
         goals |= {("JMP", cond, o) for o in outcomes}

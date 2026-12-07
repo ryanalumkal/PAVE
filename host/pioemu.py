@@ -49,12 +49,16 @@ CMD_CTRL = 0x40
 CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
 CMD_CLKDIV = 0x60  # then {hi, lo}: one instruction every {hi, lo} + 1 clocks
 CMD_AUX = 0x70     # | 0 seed {hi, lo}, 1 RAND mask, 2 jitter mask, 3 timer prescaler,
-                   #   4 matcher setup, 5 readback only, 8-11 matcher rule 0-3; data
+                   #   4 matcher setup, 5 readback only, 6 timeout {hi, lo}, 7 timeout
+                   #   prescaler, 8-11 matcher rule 0-3; data
                    #   bytes return {tripped rules, hit rules} (see cmd_rule())
 CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
 CMD_EVENT = 0x81   # then {set, clear}: global event flags; replies are the flags
 CMD_SYNC = 0x82    # then the barrier mask; replies {released[3:0], arrived[3:0]}
 CMD_CHAN = 0x83    # then channels to flush; replies {full[3:0], empty[3:0]}
+CMD_MEM_ADDR = 0x84   # then {hi, lo}: the host's data memory address (0-2047)
+CMD_MEM_WRITE = 0x85  # then data bytes, written at the address, which counts on
+CMD_MEM_READ = 0x86   # each data byte returns the byte at the address, which counts on
 CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
 CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
                    #   (one setup per block, shared by its two state machines; no reset)
@@ -62,7 +66,11 @@ CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in 
 CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [6,4:3] IMEM bank, [5] FIFO transactions
 CMD_PINCTL = 0xC1  # then 1 byte: [2:0] side-set pin, [3] release PINDIRS while halted, [4] input map on
 CMD_INMAP = 0xC2   # then 3 bytes, LSB first: SM pin i reads physical pin map[3i+2:3i]
-CMD_ROUTE = 0xC3   # then 1 byte: PUSH to / PULL from a byte channel instead of the FIFOs
+CMD_ROUTE = 0xC3   # then 1 byte: PUSH to / PULL from a byte channel or memory buffer instead of the FIFOs
+CMD_RXBUF = 0xC4   # then 4 bytes: base {hi, lo}, {ring, len[10:8]}, len[7:0]: the RX buffer
+CMD_TXBUF = 0xC5   # the same for the TX buffer
+CMD_DMASTAT = 0xC6  # data bytes return the buffers' counts and marks (see cmd_dma_status())
+CMD_WRAP = 0xC7    # then {enable, bottom}, top: zero-overhead loop
 CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
 CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
                    #   a following byte returns the IRQ flags {block 1, block 0}
@@ -150,16 +158,96 @@ def cmd_inmap(pins):
     return [CMD_INMAP, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF]
 
 
+MEM = "mem"  # cmd_route() target: the state machine's buffer in the data memory
+
+
 def cmd_route(push_ch=None, pull_ch=None):
     """Byte channels: the selected state machine's PUSHes go to channel push_ch
     (0-3) instead of its RX FIFO, and/or its PULLs come from channel pull_ch
-    instead of its TX FIFO. None: its own FIFO."""
+    instead of its TX FIFO. MEM instead of a channel: its RX / TX buffer in the
+    data memory (cmd_rxbuf(), cmd_txbuf()). None: its own FIFO."""
     v = 0
-    if push_ch is not None:
+    if push_ch == MEM:
+        v |= 0x08
+    elif push_ch is not None:
         v |= (push_ch & 3) | 4
-    if pull_ch is not None:
+    if pull_ch == MEM:
+        v |= 0x80
+    elif pull_ch is not None:
         v |= ((pull_ch & 3) << 4) | 0x40
     return [CMD_ROUTE, v]
+
+
+DMEM_SIZE = 2048  # bytes of shared data memory
+
+
+def _buf(cmd, base, length, ring):
+    assert 0 <= base < DMEM_SIZE and 1 <= length <= DMEM_SIZE
+    n = length % DMEM_SIZE  # 2048 is sent as 0
+    return [cmd, base >> 8, base & 0xFF, (0x80 if ring else 0) | (n >> 8), n & 0xFF]
+
+
+def cmd_rxbuf(base, length, ring=False):
+    """RX buffer of the selected state machine(s): with cmd_route(push_ch=MEM),
+    PUSH writes ISR to data memory base, base + 1, ... Full after length bytes
+    (a blocking PUSH waits; the host empties it with cmd_rxbuf() again or CTRL
+    FIFO flush), or with ring=True it wraps round and never fills (a capture
+    that keeps the last length bytes). Restarts the count and mark at 0."""
+    return _buf(CMD_RXBUF, base, length, ring)
+
+
+def cmd_txbuf(base, length, ring=False):
+    """TX buffer: with cmd_route(pull_ch=MEM), PULL takes data memory base,
+    base + 1, ... Empty after length bytes, or with ring=True it plays them
+    round and round (a pattern generator). Write the data (cmd_mem_write())
+    before this: it restarts the count, mark and the byte read ahead."""
+    return _buf(CMD_TXBUF, base, length, ring)
+
+
+def cmd_dma_status():
+    """8 reply bytes; dma_status(reply) decodes them."""
+    return [CMD_DMASTAT] + [0x00] * 8
+
+
+def dma_status(reply):
+    """{rx, rx_mark, rx_wrapped, timed_out, tx, tx_mark} from cmd_dma_status()'s
+    reply: bytes pushed to / pulled from the buffers, and their marks (SET FIFO
+    commit / rewind act on them as on the FIFOs)."""
+    r = reply[1:9]
+    return {"rx": ((r[0] & 15) << 8) | r[1], "rx_mark": ((r[2] & 15) << 8) | r[3],
+            "rx_wrapped": bool(r[0] & 0x80), "timed_out": bool(r[0] & 0x40),
+            "tx": ((r[4] & 15) << 8) | r[5], "tx_mark": ((r[6] & 15) << 8) | r[7]}
+
+
+def cmd_mem_addr(addr):
+    """Set the host's data memory address (0-2047), for cmd_mem_write() / cmd_mem_read()."""
+    return [CMD_MEM_ADDR, (addr >> 8) & 7, addr & 0xFF]
+
+
+def cmd_mem_write(data):
+    """Write bytes to the data memory at the host's address, which counts on."""
+    return [CMD_MEM_WRITE] + [d & 0xFF for d in data]
+
+
+def cmd_mem_read(n):
+    """Reply bytes [1:] are n bytes of the data memory from the host's address,
+    which counts on. Send cmd_mem_addr() as a transaction of its own first."""
+    return [CMD_MEM_READ] + [0x00] * n
+
+
+def cmd_wrap(bottom=None, top=None):
+    """WRAP: a non-jumping instruction at word top (this bank) goes on at word
+    bottom instead of top + 1, so a loop costs no JMP (RP2040's .wrap). No
+    arguments: off."""
+    if bottom is None:
+        return [CMD_WRAP, 0x00, 0x1F]
+    return [CMD_WRAP, 0x80 | (bottom & 31), top & 31]
+
+
+def cmd_timeout(ticks, prescale=0):
+    """Timeout for TMO: T is set ticks (1-65535) ticks after TMO 1, one tick
+    every 2^prescale (0-7) state machine cycles. Two commands; send both."""
+    return [[CMD_AUX | 6, (ticks >> 8) & 0xFF, ticks & 0xFF], [CMD_AUX | 7, prescale & 7]]
 
 
 def cmd_event(set_=0, clear=0):
@@ -313,7 +401,8 @@ def cmd_jitter(mask):
 
 
 def cmd_timer(prescale=0):
-    """IN TIMER counts state machine cycles divided by 2^prescale (0-7), up to 255."""
+    """The timer counts state machine cycles divided by 2^prescale (0-7), up to
+    65535: IN TIMER reads it as 255 past 255, time16() all 16 bits."""
     return [CMD_AUX | 3, prescale & 7]
 
 
@@ -523,8 +612,72 @@ SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC, SKIP_GT, SKIP_LE, SKIP_ALWAYS, SKIP_NEVER = ra
 SKIP_EQ, SKIP_NE, SKIP_GE, SKIP_LT = SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC
 
 
+SKIP_T, SKIP_NT = 8, 9  # the timeout ran out (T) / didn't (see tmo())
+
+
 def skip(cond, delay=0, side=None):
-    return encode(OP_IRQ, 0b111, cond & 7, ds(delay, side))
+    return encode(OP_IRQ, 0b111, cond & 0xF if cond >= 8 else cond & 7, ds(delay, side))
+
+
+# Extension instructions: PUSH / PULL encoding with bit 4 set; [7:5] the
+# operation, [3:0] its argument. RP2040's PUSH / PULL leave bits 4:0 at 0.
+EXT_EDGE, EXT_ANY, EXT_TMO, EXT_TIME, EXT_MATCH, EXT_LOAD, EXT_STORE, EXT_PEEK = range(8)
+ANY_EVENTS, ANY_PINS_HIGH, ANY_PINS_LOW, ANY_IRQS = range(4)  # wait_any() sources
+
+
+def ext(op, arg=0, delay=0, side=None):
+    return encode(OP_PUSH, op, 16 | (arg & 15), ds(delay, side))
+
+
+def wait_edge(rising, pin, delay=0, side=None):
+    """WAIT EDGE: stall until pin goes high (rising) or low, having been the
+    other way the cycle before: an edge, not a level."""
+    return ext(EXT_EDGE, (8 if rising else 0) | (pin & 7), delay, side)
+
+
+def wait_any(src, clear=False, delay=0, side=None):
+    """WAIT ANY: stall until any bit of the mask in X is set in src (ANY_EVENTS:
+    the global event flags; ANY_PINS_HIGH / ANY_PINS_LOW: the pins; ANY_IRQS:
+    the block's IRQ flags); then X = those bits. clear: also clear the event /
+    IRQ flags that fired. A timeout leaves X = 0."""
+    return ext(EXT_ANY, (4 if clear else 0) | (src & 3), delay, side)
+
+
+def tmo(arm=True, delay=0, side=None):
+    """TMO 1 starts the timeout (cmd_timeout()); when it runs out, T is set and
+    any WAIT, blocking PUSH / PULL, WAIT EDGE / ANY or PEEK goes on without its
+    effect instead of stalling. SKIP T / NT test it. TMO 0 stops it; both clear T."""
+    return ext(EXT_TMO, 1 if arm else 0, delay, side)
+
+
+def time16(delay=0, side=None):
+    """{Y, X} = the timer, 16 bits, which restarts (like IN TIMER)."""
+    return ext(EXT_TIME, 0, delay, side)
+
+
+def match(clear=False, delay=0, side=None):
+    """Run the matcher on ISR without pushing it: Z = a rule hit, C = one
+    tripped (SKIP tests them). clear: then empty ISR."""
+    return ext(EXT_MATCH, 1 if clear else 0, delay, side)
+
+
+def mem_load(dest=OSR, inc=False, delay=0, side=None):
+    """LOAD: OSR (or ISR, full) = data memory byte {Y[2:0], X}; inc: then {Y, X} += 1.
+    Takes 3 cycles when the memory is free."""
+    assert dest in (OSR, ISR)
+    return ext(EXT_LOAD, (2 if dest == ISR else 0) | (1 if inc else 0), delay, side)
+
+
+def mem_store(src=ISR, inc=False, delay=0, side=None):
+    """STORE: data memory byte {Y[2:0], X} = ISR (or OSR); inc: then {Y, X} += 1."""
+    assert src in (OSR, ISR)
+    return ext(EXT_STORE, (2 if src == OSR else 0) | (1 if inc else 0), delay, side)
+
+
+def peek(dest=X, block=True, delay=0, side=None):
+    """dest (X, Y, ISR or OSR) = the byte the next PULL would take, which
+    stays. block=False: if there is none, go on and leave dest alone."""
+    return ext(EXT_PEEK, {X: 0, Y: 1, ISR: 2, OSR: 3}[dest] | (0 if block else 4), delay, side)
 
 
 def set_osr(value, side=None):

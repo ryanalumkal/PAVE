@@ -27,7 +27,9 @@ and CAN, for example) at once. The programs survive `rst_n`. Each state machine 
 - A small ALU with zero and carry flags (see ALU and SKIP).
 
 All four share an event bus: eight global event flags, a barrier, and four byte channels that carry bytes from
-one state machine to another without the host (see Event bus).
+one state machine to another without the host (see Event bus). They also share a 2 KB data memory, a third
+IHP SRAM macro, which holds packet buffers that `PUSH` and `PULL` fill and play out, and which `LOAD` and
+`STORE` reach directly (see Data memory).
 
 Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]` arguments.
 
@@ -37,13 +39,13 @@ Instructions are 16 bits wide: `[15:13]` opcode, `[12:8]` delay/side-set, `[7:0]
 | `001`  | `WAIT`      | Source `00` (GPIO): stall until pin `index` matches the polarity. Source `01` (BIT): wait for the bit clock, see Bit clock. Source `10` (IRQ): stall until IRQ flag `index[1:0]`, or global event flag `index[2:0]` with `index[4]` set, matches the polarity (`index[3]`: `WAIT 1` leaves it set). Source `11` (SYNC): the barrier, see Event bus |
 | `010`  | `IN`        | Shift 1–8 bits from pins / X / Y / NULL / `TIMER` / `RAND` / ISR / OSR into the ISR |
 | `011`  | `OUT`       | Shift 1–8 bits out of the OSR to pins / X / Y / NULL / PINDIRS / PC / ISR. `OUT PC` with 6 or more bits is a far jump |
-| `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags) |
+| `100`  | `PUSH`/`PULL` | Move the ISR into the RX FIFO, or the TX FIFO into the OSR (with IfFull/IfEmpty and Block flags). With bit 4 set: the extension instructions (`WAIT EDGE`, `WAIT ANY`, `TMO`, `TIME16`, `MATCH`, `LOAD`, `STORE`, `PEEK`), see Extension instructions |
 | `101`  | `MOV`       | Copy a source (pins / X / Y / NULL / `CRC_OK` / `CRC` / ISR / OSR) to a destination, optionally inverted or bit-reversed, or read a status bit. `MOV PC` is a far jump. `MOV FRAME` starts a new frame for the matcher. Destination 4 is the ALU (`ADD` `SUB` `AND` `OR` `XOR` `CMP` `INC` `DEC`) |
 | `110`  | `IRQ`       | Set IRQ flag `index[1:0]` (global event flag `index[2:0]` with `index[4]` set), or clear it when bit 6 is set. With bit 7 set: `CALL` / `RET` / `SKIP` |
 | `111`  | `SET`       | Write a 5-bit immediate to pins / X / Y / PINDIRS, control the CRC unit (`SET CRC`), the line coder (`SET LINE`) or the FIFOs (`SET FIFO`), or load OSR with an 8-bit constant |
 
-See Program flow, constants and status for the instructions that go
-beyond RP2040's.
+See Program flow, constants and status, ALU and SKIP, and Extension instructions for the instructions that
+go beyond RP2040's.
 
 ### Delay and side-set
 
@@ -255,7 +257,8 @@ The host sets them up with the AUX command (`0x7s`, see SPI host interface); `pi
 
 **Timer.** `IN TIMER, n` (IN source 4) reads the state machine cycles since the last `IN TIMER`, then restarts
 the count. With prescaler `p` (`cmd_timer(p)`, 0-7) it counts once every `2^p` cycles, so it covers from 20 ns to
-about 0.65 ms per count at 50 MHz. It stops at 255. Measuring a pulse takes four words:
+about 0.65 ms per count at 50 MHz. `IN TIMER` reads 255 past 255; the count itself goes on to 65535, which
+`TIME16` reads whole (see Extension instructions). Measuring a pulse takes four words:
 
 ```
 wait 1 pin 0
@@ -345,6 +348,47 @@ send(P.cmd_ctrl(P.CTRL_RUN))                     # all four start on the same cl
 ```
 
 The status outputs on `uio[6:4]` are SM0's.
+
+### Extension instructions
+
+RP2040's `PUSH` and `PULL` leave bits 4:0 at 0. With bit 4 set, the same opcode carries eight more
+instructions: bits `[7:5]` pick the operation and `[3:0]` are its argument (`pioemu.ext()` and the builders
+below). Every program written before still runs. They were chosen to keep each one a single step that a
+protocol program needs, rather than to grow the state machine into a general processor: there is still no
+general-purpose register file, no arithmetic on memory and no interrupts.
+
+| `[7:5]` | Instruction | `pioemu` | Effect |
+|---|---|---|---|
+| 0 | `WAIT EDGE` | `wait_edge(rising, pin)` | Stall until pin `[2:0]` changes to `[3]` (1: rising). A pin already at that level doesn't release it: it waits for an edge, not a level |
+| 1 | `WAIT ANY` | `wait_any(src, clear)` | Stall until any bit of the mask in X is set in source `[1:0]` (0 the global event flags, 1 the pins high, 2 the pins low, 3 the block's IRQ flags); then X = the bits that matched. `[2]`: also clear the event / IRQ flags that matched |
+| 2 | `TMO` | `tmo(arm)` | `[0]` = 1 starts the timeout; 0 stops it. Both clear T (below) |
+| 3 | `TIME16` | `time16()` | `{Y, X}` = the timer's full 16 bits (it counts to 65535 and stops there), then restart it, like `IN TIMER` |
+| 4 | `MATCH` | `match(clear)` | Run the matcher on ISR as a `PUSH` would, without pushing: Z = a rule hit, C = the matcher tripped (`SKIP` tests them). `[0]`: then empty ISR |
+| 5 | `LOAD` | `mem_load(dest, inc)` | OSR (or ISR with `[1]`, either left full) = data memory byte `{Y[2:0], X}`. `[0]`: then `{Y, X}` += 1. Stalls until the byte is back: 3 cycles when the memory is free |
+| 6 | `STORE` | `mem_store(src, inc)` | Data memory byte `{Y[2:0], X}` = ISR (or OSR with `[1]`). `[0]`: then `{Y, X}` += 1. Completes at once into a one-byte write buffer; a second `STORE` waits while that is still full |
+| 7 | `PEEK` | `peek(dest, block)` | X / Y / ISR / OSR (`[1:0]`) = the byte the next `PULL` would take, which stays where it is. `[2]`: if there is none, go on and leave the register alone; otherwise stall |
+
+**Timeout.** `TMO 1` loads a counter with the limit the host set (AUX `0x76`, `{hi, lo}`, 1-65535) and counts it
+down once every `2^p` state machine cycles (AUX `0x77`, `p` = 0-7; `cmd_timeout(ticks, p)` sends both). When it
+reaches 0 it sets the T flag, and from then on every stall gives up: `WAIT` (any source), a blocking `PUSH` or
+`PULL`, `WAIT EDGE`, `WAIT ANY` (X = 0) and a blocking `PEEK` go on to the next instruction without their
+effect. `SKIP T` (cond 8) and `SKIP NT` (cond 9) test it. The timeout covers a whole sequence, not one
+instruction, so a receiver can bound a frame with one `TMO`:
+
+```
+tmo 1
+wait 0 pin 0     ; start bit, or give up
+...              ; the frame, every wait bounded by the same timeout
+skip nt
+jmp timed_out
+tmo 0            ; done in time: stop it
+```
+
+A `WAIT SYNC` that times out leaves the barrier. DMASTAT (below) shows T to the host.
+
+**WRAP.** WRAP (`0xC7`, `cmd_wrap(bottom, top)`) gives each state machine RP2040's `.wrap`: an instruction at
+word `top` that doesn't jump goes on at word `bottom` instead of `top + 1`, so a loop costs no `JMP` cycle.
+`cmd_wrap()` turns it off (the default).
 
 ### Instruction memory
 
@@ -467,6 +511,51 @@ allows for this, including two chips talking to each other, where the delay appl
 The `uio` pins are an SPI host interface, laid out as a standard SPI Pmod. The host uses it to load the program,
 write the TX FIFO, read the RX FIFO, and start or stop the state machine.
 
+### Data memory
+
+The four state machines and the host share 2048 bytes: one IHP SG13G2 single-port SRAM macro,
+`RM_IHPSG13_1P_1024x16_c2_bm_bist` (1024 × 16 bits, 237 × 336 µm), used a byte at a time through its byte
+write mask. It takes one access a cycle. The host goes first (it asks at most once every few SPI bits); the state machines take turns,
+round robin. A read returns one cycle after its turn.
+
+**Buffers.** Each state machine has an RX and a TX buffer in the memory: a base address and a length (1-2048),
+set by RXBUF (`0xC4`, `cmd_rxbuf(base, len, ring)`) and TXBUF (`0xC5`, `cmd_txbuf()`). ROUTE bit 3 sends its
+`PUSH`es to the RX buffer instead of its RX FIFO, and bit 7 takes its `PULL`s from the TX buffer instead of
+its TX FIFO. The program sees the buffer as its FIFO (full, empty, blocking and status bits), so every protocol
+program can capture into, or play out of, a 2 KB buffer unchanged:
+
+- RX, stop mode: full after `len` bytes; a blocking `PUSH` then waits until the host empties it (RXBUF again,
+  or a CTRL FIFO flush). Ring mode: wraps round and never fills, so it keeps the last `len` bytes (a capture
+  that stops on a trigger); `rx_wrapped` records that it went round.
+- TX, stop mode: empty after `len` bytes. Ring mode: plays them round and round (a pattern generator). The
+  buffer reads the next byte ahead, so a `PULL` usually takes it without waiting (back-to-back `PULL`s wait
+  a cycle or two for the next one). Write the data before TXBUF.
+- Each buffer keeps a mark, as the FIFOs do with transactions on, and `SET FIFO` acts on it always: RX commit
+  / discard, TX commit / rewind / flush (resend a frame from the buffer without the host).
+
+DMASTAT (`0xC6`, `cmd_dma_status()`, decoded by `dma_status()`) returns 8 bytes: `{rx_wrapped, T, 0, 0,
+rx_count[11:8]}`, `rx_count[7:0]`, the RX mark, the TX count, the TX mark (each `{0000, [11:8]}`, `[7:0]`).
+RXBUF, TXBUF, a CTRL FIFO flush and a state machine reset start the counts and marks at 0.
+
+**Direct access.** `LOAD` and `STORE` (see Extension instructions) read and write any byte, at `{Y[2:0], X}`:
+lookup tables, descriptors, or a frame assembled out of order. The host reads and writes with MEM_ADDR
+(`0x84`, `{hi, lo}`), MEM_WRITE (`0x85`, data bytes) and MEM_READ (`0x86`, one dummy byte per byte), at an
+address that counts on and wraps at 2048; send MEM_ADDR as a transaction of its own before a MEM_READ. The host
+reads one byte ahead, and a write to that byte by anyone refreshes it, so it never sees a stale byte.
+
+```python
+send(P.cmd_mem_addr(0x400)); send(P.cmd_mem_write(frame))   # a frame to send
+send(P.cmd_txbuf(0x400, len(frame)))
+send(P.cmd_route(pull_ch=P.MEM))                            # UART_TX now sends it, without the host
+```
+
+Fit: the third macro sits between the two instruction memories. After place and route (LibreLane 3.0.5) the
+standard cells take 588,000 µm² and the three macros 195,000 µm² of the 1724 × 711 µm die, 65% utilization,
+with no routing DRC, LVS or antenna errors. The worst path is still the next-PC address into an instruction
+memory, now longer by the WRAP multiplexer and the new stall conditions: setup slack at 50 MHz is +3.3 ns at
+the typical corner and -5.3 ns at the slow, 125 °C corner (from +4.5 and -3.0 ns before the data memory and the
+extension instructions).
+
 ### SPI host interface
 
 | Pin      | Direction | Signal |
@@ -492,7 +581,7 @@ shifts in, `MISO` returns the status byte.
 | `0x1a` | WRITE_IMEM | `{hi, lo}` per word | Writes words at address `a`, `a+1`, ... (wraps at 32) in the bank of each selected state machine. Allowed while running |
 | `0x5a` | WRITE_IMEM | `{hi, lo}` per word | The same, starting at address `16 + a` |
 | `0x60` | CLKDIV | `{hi, lo}` | The state machine executes one instruction every `{hi, lo} + 1` clocks (default 0: every clock). Takes effect at once, even while running. Only `rst_n` resets it |
-| `0x7s` | AUX | see effect | Timer, random source and matcher (see Timer, random source and matcher). `s = 0`: seed, `{hi, lo}`. `1`: RAND mask, 1 byte (default `0xFF`). `2`: jitter mask, 1 byte, bits 2:0 (default 0, off). `3`: timer prescaler, 1 byte, bits 2:0. `4`: matcher setup, 1 byte `{flag[2], global, halt, IRQ on, flag[1:0]}` (with `global`: event flag `flag[2:0]`, else block IRQ flag `flag[1:0]`); also clears the tripped-rule flags. `5`: nothing (readback only). `8`-`B`: rule `s - 8`, 3 bytes: value, mask, `{enable, -, trip, chain, pos[3:0]}`. Every data byte returns `{tripped rules[3:0], hit rules[3:0]}` |
+| `0x7s` | AUX | see effect | Timer, random source and matcher (see Timer, random source and matcher). `s = 0`: seed, `{hi, lo}`. `1`: RAND mask, 1 byte (default `0xFF`). `2`: jitter mask, 1 byte, bits 2:0 (default 0, off). `3`: timer prescaler, 1 byte, bits 2:0. `4`: matcher setup, 1 byte `{flag[2], global, halt, IRQ on, flag[1:0]}` (with `global`: event flag `flag[2:0]`, else block IRQ flag `flag[1:0]`); also clears the tripped-rule flags. `5`: nothing (readback only). `6`: timeout limit, `{hi, lo}`. `7`: timeout prescaler, 1 byte, bits 2:0 (see Extension instructions). `8`-`B`: rule `s - 8`, 3 bytes: value, mask, `{enable, -, trip, chain, pos[3:0]}`. Every data byte returns `{tripped rules[3:0], hit rules[3:0]}` |
 | `0x20` | WRITE_TX | data bytes | Pushes each byte into the TX FIFO. A byte sent while the FIFO is full is dropped and sets `TX_OVF` |
 | `0x30` | READ_RX | one dummy byte per byte read | Pops one byte from the RX FIFO per byte clocked out. Reads while empty return `0x00` and set `RX_UDF` |
 | `0xAs` | CRC | 4 bytes, MSB first | CRC setup, MSB-aligned to bit 31: `s = 0` polynomial, `1` start value, `2` check value. `s = 4`-`6`: the same for setup B (its top 16 bits). One set per block, with no reset: write it before use |
@@ -502,21 +591,28 @@ shifts in, `MISO` returns the status byte.
 | `0x81` | EVENT | `{set, clear}` | Global event flags to set, then to clear (a set wins). Each data byte returns the flags (see Event bus) |
 | `0x82` | SYNC | 1 byte | Barrier mask, bit `k` = SM `k` (default 0, off). Returns `{released[3:0], arrived[3:0]}` |
 | `0x83` | CHAN | 1 byte | Byte channels to flush. Returns `{full[3:0], empty[3:0]}` |
+| `0x84` | MEM_ADDR | `{hi, lo}` | The host's data memory address (0-2047; see Data memory) |
+| `0x85` | MEM_WRITE | data bytes | Writes each byte at the address, which counts on |
+| `0x86` | MEM_READ | one dummy byte per byte read | Returns the byte at the address, which counts on |
 | `0x4c` | CTRL | none | `c[0]`: running ← `c[0]`. `c[1]`: execute one instruction. `c[2]`: reset the state machine (PC, registers, pins, flags, its barrier state, all four IRQ flags of its block; not the program). `c[3]`: flush both FIFOs |
 | `0xC0` | SMCFG | 1 byte | `[2:0]` pin base, `{[6], [4:3]}` home IMEM bank (0-7), `[5]` FIFO transactions (see Four state machines in two blocks). Default: base 0, the first state machine of each block bank 0, the second bank 1, no transactions |
 | `0xC1` | PINCTL | 1 byte | `[2:0]` side-set pin (default 1), `[3]` release PINDIRS while halted, `[4]` input map on (see Pins) |
 | `0xC2` | INMAP | 3 bytes, LSB first | State machine pin `i` reads physical pin `map[3i+2:3i]` (with PINCTL `[4]`). Default: pin `i` reads pin `i` |
-| `0xC3` | ROUTE | 1 byte | `[2]`: `PUSH` goes to channel `[1:0]`; `[6]`: `PULL` comes from channel `[5:4]` (see Event bus). Default 0: the FIFOs |
+| `0xC3` | ROUTE | 1 byte | `[2]`: `PUSH` goes to channel `[1:0]`; `[6]`: `PULL` comes from channel `[5:4]` (see Event bus). `[3]`: `PUSH` goes to the RX buffer, `[7]`: `PULL` comes from the TX buffer (see Data memory; these win over a channel). Default 0: the FIFOs |
+| `0xC4` | RXBUF | 4 bytes | RX buffer: base `{hi, lo}`, `{ring, 0000, len[10:8]}`, `len[7:0]` (0 means 2048). Restarts its count and mark |
+| `0xC5` | TXBUF | 4 bytes | TX buffer, the same layout |
+| `0xC6` | DMASTAT | 8 to read | The buffers' counts and marks, and T (see Data memory) |
+| `0xC7` | WRAP | 2 bytes | `{enable, 00, bottom[4:0]}`, `top`: see Extension instructions. Default off |
 | `0xD0` | OWNER | 1 or 2 bytes | Physical pin `k` is driven by state machine `{second[k], first[k]}` (one byte: the second is 0, so bit `k` picks SM1 over SM0). Default 0 (SM0 drives every pin) |
 | `0xEm` | SELECT | none, or 1 to read | `m[k]`: SM `k`. The state machines that later commands go to, until the next SELECT. Default SM0. A following byte returns the IRQ flags, block 0 in `[3:0]` and block 1 in `[7:4]` |
 | `0xF0` | EXEC | `{hi, lo}` | The selected state machines run this instruction once, next, even while halted. The PC doesn't advance (a jump still jumps). One with an EXEC still pending refuses it. Each data byte returns `{refused[3:0], pending[3:0]}` |
 | `0xF1` | EXEC_STATUS | 1 to read | Returns `{refused[3:0], pending[3:0]}`, then clears the refused flags |
 
 SELECT applies to WRITE_IMEM, WRITE_TX, READ_RX, CTRL, CLKDIV, AUX, BITCLK, CRC, LINECFG, SMCFG, PINCTL, INMAP,
-ROUTE and EXEC; each state machine has its own copy of everything these set, except the CRC setups (one per
+ROUTE, RXBUF, TXBUF, DMASTAT, WRAP and EXEC; each state machine has its own copy of everything these set, except the CRC setups (one per
 block). With both selected, writes go to both, which starts them on the same
 clock (`0xE3`, then `0x41`). STATUS and READ_RX read the lowest-numbered selected state machine.
-PINCFG, OWNER, EVENT, SYNC and CHAN are shared. After reset SM0 is selected, so a host that never sends SELECT
+PINCFG, OWNER, EVENT, SYNC, CHAN and the MEM commands are shared. After reset SM0 is selected, so a host that never sends SELECT
 drives SM0 alone.
 
 Every command code is in use; the low nibble of PINCFG, SMCFG and EXEC picks among related commands, and
@@ -705,8 +801,8 @@ cd test
 make             # instruction set, SPI host interface, reference-model scoreboard
 make protocols   # the protocol programs, low-speed USB, CAN, UART formats, JTAG, SWD, PS/2 and Ethernet:
                  # against software peers, and chip to chip
-make IMEM_SRAM=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements
-                 # the same with IHP's model of the SRAM macro the chip is built with
+make IMEM_SRAM=1 COCOTB_TEST_MODULES=test_gl,test_spi,test_two_sm,test_features,test_blocks,test_aux,test_improvements,test_dmem
+                 # the same with IHP's models of the SRAM macros the chip is built with
 make rig         # the DE1-SoC test rig top level, with the testbench playing the ESP32
 ../formal/run_formal.sh
 ../tools/harden_local.sh --gl   # the GDS flow (LibreLane, in Docker), then the gate-level tests
@@ -733,6 +829,10 @@ make rig         # the DE1-SoC test rig top level, with the testbench playing th
   peer in [`test/proto_models.py`](../test/proto_models.py) that checks the timing as well as the data: a JTAG
   TAP, an SWD target with WAIT and FAULT, a PS/2 host and device, and a Manchester receiver and transmitter
   with a 1% clock error. Each also runs chip to chip.
+- `test/test_dmem.py` tests the data memory and the extension instructions: host reads and writes, `LOAD` /
+  `STORE` (also at a clock divider), the RX and TX buffers in stop and ring mode with their marks, `PEEK`, the
+  timeout on each kind of stall, `WAIT EDGE`, `WAIT ANY`, `TIME16`, `MATCH`, WRAP, and all four state machines
+  sharing the memory with the host. The scoreboard's random programs cover them cycle by cycle too.
 - `test/test_spi.py`, `test/test_gl.py` and the protocol tests use only the top-level pins, so they can also run
   against the gate-level netlist.
 

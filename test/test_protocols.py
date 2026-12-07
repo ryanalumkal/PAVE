@@ -471,3 +471,32 @@ async def test_uart_rx_bitclk_bad_stop_bit(dut):
         await send(byte, stop)
     got = await stream(a, n_rx=len(frames))
     assert got == [byte for byte, _ in frames], f"received {[hex(x) for x in got]}"
+
+
+@cocotb.test()
+async def test_uart_rx_bitclk_low_cycles_per_bit(dut):
+    """UART_RX_BITCLK at 10 cycles per bit, from senders 2% fast and 2% slow.
+    Bytes with no edges after the start bit (0x00, 0x80) are sampled from the start
+    edge alone: the program must not re-align after the hardware already has, or every
+    sample lands one cycle (a tenth of a bit) late and a fast sender's 0x00 reads 0x80
+    (that version handled senders at most 1% fast at this rate; this one 2.5%)."""
+    from cocotb.triggers import Timer
+
+    from spi_host import spi_transfer
+
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 0, 1)
+    cycles = 10
+    await spi_transfer(a, P.cmd_bitclk(cycles, resync_pin=0))
+    await start(a, P.UART_RX_BITCLK)
+    data = [0x74, 0x00, 0x80, 0x01]
+    for err in (+0.02, -0.02):
+        bit_ps = int(cycles * 10_000 / (1 + err))  # clk is 10 ns
+        for byte in data:
+            for b in [0] + [(byte >> i) & 1 for i in range(8)] + [1]:
+                set_bit(tb.a_ui_ext, 0, b)
+                await Timer(bit_ps, unit="ps")
+            await Timer(4 * bit_ps, unit="ps")  # idle: time to drain the RX FIFO
+        got = await stream(a, n_rx=len(data))
+        assert got == data, f"rate error {err:+.1%}: received {[hex(x) for x in got]}"

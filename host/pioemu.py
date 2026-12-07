@@ -994,10 +994,13 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
 # 8N1 receiver on ui[0]. Configure with cmd_bitclk(cycles_per_bit, resync_pin=0):
 # the bit clock re-aligns on every edge, so the sender's clock may be several
 # percent off.
+# While idle it re-aligns (dropping held strobes) every other cycle, so the
+# start bit's own edge re-alignment is the last one: re-aligning again after
+# seeing the edge would put every sample one cycle later.
 UART_RX_BITCLK = [
-    wait(0, 0),                 # 0: start bit edge
-    wait_bit(realign=True),     # 1: next strobe: the middle of the start bit
-    wait_bit(),                 # 2
+    wait_bit(realign=True),     # 0: idle: drop held strobes
+    jmp(0, PIN0),               # 1: line still high: keep waiting for the start bit
+    wait_bit(),                 # 2: middle of the start bit
     set_(X, 7),                 # 3
     wait_bit(),                 # 4: middle of a data bit
     in_(PINS, 1),               # 5: (IN shifts left, so the byte arrives reversed)

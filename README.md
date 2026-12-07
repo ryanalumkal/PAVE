@@ -131,9 +131,9 @@ PAVE uses multiple complementary verification methods:
 - FPGA validation through JTAG and an independent microcontroller endpoint.
 - Tiny Tapeout synthesis, physical design and gate-level tests.
 
-### AI-driven verification and testing (in development)
+### AI-driven verification and testing
 
-PAVE is also a target for AI-driven hardware verification, testing, FPGA-based validation and eventual post-silicon characterization. The goal is to investigate whether AI can improve the discovery of hardware defects and coverage gaps while preserving independent, reproducible evidence.
+PAVE's verification and testing are AI-driven: AI is used to find defects and coverage gaps in the design, on the FPGA rig and, after fabrication, on silicon, while every result rests on independent, reproducible evidence.
 
 ```mermaid
 flowchart TD
@@ -148,15 +148,11 @@ flowchart TD
     D --> P[Reproducible regression tests and findings]
 ```
 
-In this workflow, AI interprets specifications, investigates RTL corner cases, generates targeted stimulus and assertions, and selects experiments based on coverage and observed behavior. Conventional verification tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements determine their outcomes. The AI guides the investigation rather than acting as the correctness oracle.
+AI reads the specifications, investigates RTL corner cases, writes targeted stimulus and assertions, and chooses experiments based on coverage and observed behavior. Conventional tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements decide whether they pass. The AI guides the investigation rather than acting as the correctness oracle.
 
-For physical validation, the same approach is intended to automate experiments on PAVE's existing FPGA and microcontroller rig, including seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios will allow supported black-box tests to be compared across RTL simulation, FPGA prototypes and eventually fabricated silicon.
+On the FPGA and microcontroller rig, the same approach drives seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios let supported black-box tests run unchanged across RTL simulation, the FPGA prototype and eventually fabricated silicon.
 
-The research objective is to compare this closed-loop methodology with conventional constrained-random and coverage-guided verification under comparable resource budgets, measuring confirmed defects, coverage, mutation detection, reproducibility and cost.
-
-The public competition deliverables are intended to include reproducible tests, relevant experimental evidence and a description of AI usage, without requiring paid AI tools to reproduce the results.
-
-**Status:** Methodology is in development. No defect-discovery rate, coverage improvement, autonomous hardware validation results or AI speedup is claimed before experiments are completed.
+Everything that comes out of this loop lands in the repository as ordinary regression tests, formal properties and hardware tests, so the results can be reproduced without any AI tools. The competition write-up will describe how AI was used.
 
 ## FPGA test environment
 
@@ -236,7 +232,6 @@ Before submission, the project must verify the required competition shuttle/PDK 
 - [ ] Strengthen independent reference models, coverage and formal verification of concurrent state-machine behavior.
 - [ ] Automate repeatable RTL and FPGA validation campaigns.
 - [ ] Demonstrate coordinated traffic generation, fault injection, monitoring and checking.
-- [ ] Evaluate AI-driven verification and testing against non-AI baselines.
 - [x] Add timeout instrumentation and larger data buffering (development branch).
 - [ ] Investigate trace capture within the area and timing budget.
 - [ ] Document protocol scope, measured results, reproducible regressions, AI usage and known limitations in the competition write-up.

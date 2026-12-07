@@ -39,7 +39,7 @@ fi
 run="$work/run"
 mkdir -p "$run"
 find "$run" -mindepth 1 -maxdepth 1 ! -name runs -exec rm -rf {} +
-(cd "$repo" && git ls-files -co --exclude-standard -z src info.yaml docs LICENSE macro test |
+(cd "$repo" && git ls-files -co --exclude-standard -z src info.yaml docs LICENSE macro test host |
   xargs -0 cp --parents -t "$run")
 cp -r "$work/tt" "$run/tt"
 (cd "$run" && git init -q . && git remote add origin "$(git -C "$repo" remote get-url origin)" &&

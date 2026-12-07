@@ -211,7 +211,7 @@ See [FPGA setup and wiring](fpga/de1soc/README.md) for prerequisites, clock cont
 
 ### ASIC physical design
 
-The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow. The latest local harden of the development branch (three IHP SRAM macros, about 65% utilization) passes LVS and DRC and meets timing at the typical corner (+3.1 ns slack) but not at the slow corner (-5.1 ns); the target frequency is **not** a claim of all-corner timing closure.
+The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow. The latest local harden of the development branch (three IHP SRAM macros, about 65% utilization) passes LVS, antenna and routing DRC and meets setup and hold at 50 MHz on all three nominal-RC corners: setup slack +0.49 ns slow (1.08 V, 125 °C), +6.6 ns typical, +10.2 ns fast. Some max-slew and max-capacitance warnings remain at the slow corner. The min/max RC corners and Tiny Tapeout precheck are not yet checked, and CI's GDS workflow has not yet been run on this branch.
 
 Before submission, the project must verify the required competition shuttle/PDK flow, SRAM macro integration, timing across relevant corners, DRC/LVS, Tiny Tapeout precheck and gate-level regressions. See [Actions](../../actions) and the branch-specific configuration for current evidence.
 

@@ -1,7 +1,9 @@
 name: gds
 
+# Manual only, to save Actions minutes: harden locally with tools/harden_local.sh,
+# and run this once (Actions tab, Run workflow) before submitting, since the
+# submission is built from its artifacts.
 on:
-  push:
   workflow_dispatch:
 
 jobs:

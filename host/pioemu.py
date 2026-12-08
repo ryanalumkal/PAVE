@@ -8,8 +8,14 @@ it to the ESP32 next to host/esp32/pio_host.py). It has no dependencies.
 Contents:
   - SPI host interface: command bytes, CTRL bits, status bits, payload builders
   - Assembler: one function per instruction, each taking delay= and side=
-  - Programs: UART_TX, UART_RX, SPI_CONTROLLER, SPI_TARGET, I2C_CONTROLLER, I2C_TARGET
-  - Framing: spi_frame(), i2c_frame(), i2c_decode()
+  - Programs: UART_TX, UART_RX, SPI_CONTROLLER, SPI_TARGET, I2C_CONTROLLER, I2C_TARGET,
+    and uart_tx_program() / uart_rx_program() for other UART frame formats
+  - Framing: spi_frame(), i2c_frame(), i2c_decode(), uart_tx_bytes(), uart_rx_decode()
+  - Driver helpers (generators of SPI transactions): run(), arun(), fifo_stream(), load()
+
+More protocols, each a module of its own: usbpio (low-speed USB), canpio
+(CAN), jtagpio (JTAG), swdpio (SWD), ps2pio (PS/2), ethpio (Manchester-coded
+Ethernet frames).
 
 Every program runs at a bit rate of clk/10 (one SCL / SCK / UART bit = 10 clock
 cycles) and fits the 32-word instruction memory.
@@ -43,22 +49,40 @@ CMD_CTRL = 0x40
 CMD_WRITE_IMEM_HI = 0x50  # WRITE_IMEM starting at 16 + arg
 CMD_CLKDIV = 0x60  # then {hi, lo}: one instruction every {hi, lo} + 1 clocks
 CMD_AUX = 0x70     # | 0 seed {hi, lo}, 1 RAND mask, 2 jitter mask, 3 timer prescaler,
-                   #   4 matcher setup, 5 readback only, 8-11 matcher rule 0-3; data
+                   #   4 matcher setup, 5 readback only, 6 timeout {hi, lo}, 7 timeout
+                   #   prescaler, 8-11 matcher rule 0-3; data
                    #   bytes return {tripped rules, hit rules} (see cmd_rule())
 CMD_PINCFG = 0x80  # then {pin3, pin2, pin1, pin0} pad modes, 2 bits each
+CMD_EVENT = 0x81   # then {set, clear}: global event flags; replies are the flags
+CMD_SYNC = 0x82    # then the barrier mask; replies {released[3:0], arrived[3:0]}
+CMD_CHAN = 0x83    # then channels to flush; replies {full[3:0], empty[3:0]}
+CMD_MEM_ADDR = 0x84   # then {hi, lo}: the host's data memory address (0-2047)
+CMD_MEM_WRITE = 0x85  # then data bytes, written at the address, which counts on
+CMD_MEM_READ = 0x86   # each data byte returns the byte at the address, which counts on
 CMD_LINECFG = 0xB0  # then 2 bytes: line coder setup bits 7:0, 11:8
 CMD_CRC = 0xA0     # | 0 polynomial, 1 start value, 2 check value; then 4 bytes, MSB first
                    #   (one setup per block, shared by its two state machines; no reset)
 CMD_BITCLK = 0x90  # | {resync enable, pin}, then {hi, lo}: bit clock period in quarter cycles
-CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [4:3] IMEM bank, [5] FIFO transactions
+CMD_SMCFG = 0xC0   # then 1 byte: [2:0] pin base, [6,4:3] IMEM bank, [5] FIFO transactions
+CMD_PINCTL = 0xC1  # then 1 byte: [2:0] side-set pin, [3] release PINDIRS while halted, [4] input map on
+CMD_INMAP = 0xC2   # then 3 bytes, LSB first: SM pin i reads physical pin map[3i+2:3i]
+CMD_ROUTE = 0xC3   # then 1 byte: PUSH to / PULL from a byte channel or memory buffer instead of the FIFOs
+CMD_RXBUF = 0xC4   # then 4 bytes: base {hi, lo}, {ring, len[10:8]}, len[7:0]: the RX buffer
+CMD_TXBUF = 0xC5   # the same for the TX buffer
+CMD_DMASTAT = 0xC6  # data bytes return the buffers' counts and marks (see cmd_dma_status())
+CMD_WRAP = 0xC7    # then {enable, bottom}, top: zero-overhead loop
 CMD_OWNER = 0xD0   # then 1 or 2 bytes: pin k is driven by SM {second[k], first[k]}
 CMD_SELECT = 0xE0  # | mask: the state machines later commands go to (bit k = SM k);
                    #   a following byte returns the IRQ flags {block 1, block 0}
 CMD_EXEC = 0xF0    # then {hi, lo}: the selected state machines run this instruction once
-                   #   (one EXEC register for all four: a pending EXEC runs the latest one)
+                   #   (each has its own EXEC register; a pending one refuses a new EXEC);
+                   #   each data byte replies {refused[3:0], pending[3:0]}
+CMD_EXEC_STATUS = 0xF1  # each data byte replies {refused[3:0], pending[3:0]}, then clears refused
 
 # Four state machines in two blocks (SM0-SM1 block 0, SM2-SM3 block 1; each
-# block has its own 128-word instruction memory and four IRQ flags). SELECT
+# block has its own 256-word instruction memory (eight banks of 32) and four
+# IRQ flags; eight global event flags, a barrier and four byte channels are
+# shared by all four). SELECT
 # picks which ones the per-state-machine commands (WRITE_IMEM, WRITE_TX,
 # READ_RX, CTRL, CLKDIV, BITCLK, CRC, LINECFG, SMCFG, EXEC) go to; STATUS and
 # READ_RX read the lowest-numbered selected one.
@@ -111,11 +135,146 @@ def cmd_select(mask):
 
 def cmd_smcfg(base=0, bank=None, txn=False):
     """Pin base (state machine pin i is physical pin (i + base) mod 8), home
-    IMEM bank (0-3; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
+    IMEM bank (0-7; by default SM0 runs bank 0 and SM1 bank 1: WRITE_IMEM
     writes it and a CTRL reset starts there) and FIFO transactions (SET FIFO)
     of the selected state machine(s)."""
-    assert bank in (0, 1, 2, 3), "give the bank: SMCFG sets every field"
-    return [CMD_SMCFG, (base & 7) | (bank << 3) | (int(bool(txn)) << 5)]
+    assert bank in range(8), "give the bank: SMCFG sets every field"
+    return [CMD_SMCFG, (base & 7) | ((bank & 3) << 3) | (int(bool(txn)) << 5) | ((bank >> 2) << 6)]
+
+
+def cmd_pinctl(side_pin=1, release_on_halt=False, in_map=False):
+    """Side-set pin (a state machine pin, 1 after reset); release_on_halt: the
+    state machine's PINDIRS read as 0 while it is halted, so the pads it
+    drives let go (and drive again when it runs); in_map: inputs come through
+    the INMAP table instead of the pin base rotation."""
+    return [CMD_PINCTL, (side_pin & 7) | (int(bool(release_on_halt)) << 3) | (int(bool(in_map)) << 4)]
+
+
+def cmd_inmap(pins):
+    """Input map: state machine pin i reads physical pin pins[i] (8 entries;
+    takes effect with cmd_pinctl(in_map=True))."""
+    assert len(pins) == 8 and all(0 <= p < 8 for p in pins)
+    m = sum(p << (3 * i) for i, p in enumerate(pins))
+    return [CMD_INMAP, m & 0xFF, (m >> 8) & 0xFF, (m >> 16) & 0xFF]
+
+
+MEM = "mem"  # cmd_route() target: the state machine's buffer in the data memory
+
+
+def cmd_route(push_ch=None, pull_ch=None):
+    """Byte channels: the selected state machine's PUSHes go to channel push_ch
+    (0-3) instead of its RX FIFO, and/or its PULLs come from channel pull_ch
+    instead of its TX FIFO. MEM instead of a channel: its RX / TX buffer in the
+    data memory (cmd_rxbuf(), cmd_txbuf()). None: its own FIFO."""
+    v = 0
+    if push_ch == MEM:
+        v |= 0x08
+    elif push_ch is not None:
+        v |= (push_ch & 3) | 4
+    if pull_ch == MEM:
+        v |= 0x80
+    elif pull_ch is not None:
+        v |= ((pull_ch & 3) << 4) | 0x40
+    return [CMD_ROUTE, v]
+
+
+DMEM_SIZE = 2048  # bytes of shared data memory
+
+
+def _buf(cmd, base, length, ring):
+    assert 0 <= base < DMEM_SIZE and 1 <= length <= DMEM_SIZE
+    n = length % DMEM_SIZE  # 2048 is sent as 0
+    return [cmd, base >> 8, base & 0xFF, (0x80 if ring else 0) | (n >> 8), n & 0xFF]
+
+
+def cmd_rxbuf(base, length, ring=False):
+    """RX buffer of the selected state machine(s): with cmd_route(push_ch=MEM),
+    PUSH writes ISR to data memory base, base + 1, ... Full after length bytes
+    (a blocking PUSH waits; the host empties it with cmd_rxbuf() again or CTRL
+    FIFO flush), or with ring=True it wraps round and never fills (a capture
+    that keeps the last length bytes). Restarts the count and mark at 0."""
+    return _buf(CMD_RXBUF, base, length, ring)
+
+
+def cmd_txbuf(base, length, ring=False):
+    """TX buffer: with cmd_route(pull_ch=MEM), PULL takes data memory base,
+    base + 1, ... Empty after length bytes, or with ring=True it plays them
+    round and round (a pattern generator). Write the data (cmd_mem_write())
+    before this: it restarts the count, mark and the byte read ahead."""
+    return _buf(CMD_TXBUF, base, length, ring)
+
+
+def cmd_dma_status():
+    """8 reply bytes; dma_status(reply) decodes them."""
+    return [CMD_DMASTAT] + [0x00] * 8
+
+
+def dma_status(reply):
+    """{rx, rx_mark, rx_wrapped, timed_out, tx, tx_mark} from cmd_dma_status()'s
+    reply: bytes pushed to / pulled from the buffers, and their marks (SET FIFO
+    commit / rewind act on them as on the FIFOs)."""
+    r = reply[1:9]
+    return {"rx": ((r[0] & 15) << 8) | r[1], "rx_mark": ((r[2] & 15) << 8) | r[3],
+            "rx_wrapped": bool(r[0] & 0x80), "timed_out": bool(r[0] & 0x40),
+            "tx": ((r[4] & 15) << 8) | r[5], "tx_mark": ((r[6] & 15) << 8) | r[7]}
+
+
+def cmd_mem_addr(addr):
+    """Set the host's data memory address (0-2047), for cmd_mem_write() / cmd_mem_read()."""
+    return [CMD_MEM_ADDR, (addr >> 8) & 7, addr & 0xFF]
+
+
+def cmd_mem_write(data):
+    """Write bytes to the data memory at the host's address, which counts on."""
+    return [CMD_MEM_WRITE] + [d & 0xFF for d in data]
+
+
+def cmd_mem_read(n):
+    """Reply bytes [1:] are n bytes of the data memory from the host's address,
+    which counts on. Send cmd_mem_addr() as a transaction of its own first."""
+    return [CMD_MEM_READ] + [0x00] * n
+
+
+def cmd_wrap(bottom=None, top=None):
+    """WRAP: a non-jumping instruction at word top (this bank) goes on at word
+    bottom instead of top + 1, so a loop costs no JMP (RP2040's .wrap). No
+    arguments: off."""
+    if bottom is None:
+        return [CMD_WRAP, 0x00, 0x1F]
+    return [CMD_WRAP, 0x80 | (bottom & 31), top & 31]
+
+
+def cmd_timeout(ticks, prescale=0):
+    """Timeout for TMO: T is set ticks (1-65535) ticks after TMO 1, one tick
+    every 2^prescale (0-7) state machine cycles. Two commands; send both."""
+    return [[CMD_AUX | 6, (ticks >> 8) & 0xFF, ticks & 0xFF], [CMD_AUX | 7, prescale & 7]]
+
+
+def cmd_event(set_=0, clear=0):
+    """Set, then clear, global event flags (bit f = flag f; a set wins). Reply
+    [1] is the flags before."""
+    return [CMD_EVENT, set_ & 0xFF, clear & 0xFF]
+
+
+def cmd_event_read():
+    """Reply[1] is the eight global event flags."""
+    return [CMD_EVENT, 0x00]  # sets nothing (and no clear byte): just the readback
+
+
+def cmd_sync(mask):
+    """Barrier mask: bit k = SM k takes part in WAIT SYNC (0: barrier off).
+    Reply[1] is {released[3:0], arrived[3:0]}."""
+    return [CMD_SYNC, mask & 0xF]
+
+
+def cmd_chan(flush=0):
+    """Flush byte channels (bit c = channel c). Reply[1] is {full[3:0], empty[3:0]}."""
+    return [CMD_CHAN, flush & 0xF]
+
+
+def cmd_exec_status():
+    """Reply[1] is {refused[3:0], pending[3:0]} (bit k = SM k); reading clears refused."""
+    return [CMD_EXEC_STATUS, 0x00]
 
 
 def cmd_irq_flags(mask=1):
@@ -124,10 +283,12 @@ def cmd_irq_flags(mask=1):
     return [CMD_SELECT | (mask & 15), 0x00]
 
 
-def cmd_exec(instr):
+def cmd_exec(instr, check=False):
     """The selected state machines run instr once, next, even while halted; the
-    PC doesn't advance (a jump still jumps)."""
-    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF]
+    PC doesn't advance (a jump still jumps). Each has its own EXEC register: one
+    still pending (a WAIT that hasn't released) refuses it. check: one more
+    byte, whose reply ([3]) is {refused[3:0], pending[3:0]} after this EXEC."""
+    return [CMD_EXEC, (instr >> 8) & 0xFF, instr & 0xFF] + ([0x00] if check else [])
 
 
 def cmd_owner(sm1_pins=0, block1_pins=None):
@@ -240,15 +401,21 @@ def cmd_jitter(mask):
 
 
 def cmd_timer(prescale=0):
-    """IN TIMER counts state machine cycles divided by 2^prescale (0-7), up to 255."""
+    """The timer counts state machine cycles divided by 2^prescale (0-7), up to
+    65535: IN TIMER reads it as 255 past 255, time16() all 16 bits."""
     return [CMD_AUX | 3, prescale & 7]
 
 
-def cmd_matcher(irq=None, halt=False):
-    """What a tripped rule does: set IRQ flag irq (0-3) and/or halt the state
-    machine. Also clears the tripped-rule flags (cmd_match_read())."""
-    v = (0 if irq is None else 4 | (irq & 3)) | (8 if halt else 0)
-    return [CMD_AUX | 4, v]
+def cmd_matcher(irq=None, halt=False, event=None):
+    """What a tripped rule does: set block IRQ flag irq (0-3), or global event
+    flag event (0-7: any state machine, either block, can wait on it), and/or
+    halt the state machine. Also clears the tripped-rule flags (cmd_match_read())."""
+    assert irq is None or event is None, "one flag: a block IRQ or a global event"
+    if event is not None:
+        v = 4 | 16 | (event & 3) | ((event >> 2 & 1) << 5)
+    else:
+        v = 0 if irq is None else 4 | (irq & 3)
+    return [CMD_AUX | 4, v | (8 if halt else 0)]
 
 
 MATCH_ANY = 15  # rule position: any byte of the frame
@@ -328,13 +495,33 @@ def jmp(addr, cond=ALWAYS, delay=0, side=None):
     return encode(OP_JMP, cond, addr, ds(delay, side))
 
 
-WAIT_GPIO, WAIT_BIT, WAIT_IRQ = 0, 1, 2  # WAIT sources
-IRQ_FLAGS = 4  # shared by both state machines
+WAIT_GPIO, WAIT_BIT, WAIT_IRQ, WAIT_SYNC = 0, 1, 2, 3  # WAIT sources
+IRQ_FLAGS = 4  # shared by both state machines of a block
+EVENT_FLAGS = 8  # global: shared by all four state machines and the host
 
 
 def irq(flag, clear=False, delay=0, side=None):
     """IRQ SET / IRQ CLEAR flag (0-3)."""
     return encode(OP_IRQ, (1 << 1) if clear else 0, flag & 3, ds(delay, side))
+
+
+def event(flag, clear=False, delay=0, side=None):
+    """Set / clear global event flag (0-7), which every state machine sees."""
+    return encode(OP_IRQ, (1 << 1) if clear else 0, 16 | (flag & 7), ds(delay, side))
+
+
+def wait_event(pol, flag, keep=False, delay=0, side=None):
+    """WAIT 1 EV flag: stall until global event flag (0-7) is set, then clear
+    it (keep=True leaves it set, so several state machines can start on one
+    event). WAIT 0 EV flag: stall until it is clear."""
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, 16 | (8 if keep else 0) | (flag & 7),
+                  ds(delay, side))
+
+
+def wait_sync(delay=0, side=None):
+    """WAIT SYNC: stall at the barrier until every state machine in the SYNC
+    mask (cmd_sync()) is there; they all leave on the same clock edge."""
+    return encode(OP_WAIT, (1 << 2) | WAIT_SYNC, 0, ds(delay, side))
 
 
 def call(addr, delay=0, side=None):
@@ -347,10 +534,11 @@ def ret(delay=0, side=None):
     return encode(OP_IRQ, 0b110, 0, ds(delay, side))
 
 
-def wait_irq(pol, flag, delay=0, side=None):
-    """WAIT 1 IRQ flag: stall until the flag is set, then clear it.
+def wait_irq(pol, flag, keep=False, delay=0, side=None):
+    """WAIT 1 IRQ flag: stall until the flag is set, then clear it (unless keep).
     WAIT 0 IRQ flag: stall until it is clear."""
-    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, flag & 3, ds(delay, side))
+    return encode(OP_WAIT, ((pol & 1) << 2) | WAIT_IRQ, (8 if keep else 0) | (flag & 3),
+                  ds(delay, side))
 
 
 def wait_bit(realign=False, delay=0, side=None):
@@ -390,6 +578,108 @@ def set_(dest, value, delay=0, side=None):
     return encode(OP_SET, dest, value, ds(delay, side))
 
 
+# ALU (MOV destination 4): d = d op s. Operand pairs: (X, Y), (Y, X), (X, ISR),
+# (X, OSR); INC / DEC take X, Y, ISR or OSR. Each sets the flags Z (result 0)
+# and C (ADD / INC: carry out; SUB / CMP / DEC: no borrow, d >= s; logic: 0),
+# which SKIP tests.
+ALU_ADD, ALU_SUB, ALU_AND, ALU_OR, ALU_XOR, ALU_CMP, ALU_INC, ALU_DEC = range(8)
+_ALU_PAIRS = {(X, Y): 0, (Y, X): 1, (X, ISR): 2, (X, OSR): 3}
+_ALU_TARGETS = {X: 0, Y: 1, ISR: 2, OSR: 3}
+
+
+def alu(op, dst=X, src=Y, delay=0, side=None):
+    if op in (ALU_INC, ALU_DEC):
+        form = _ALU_TARGETS[dst]
+    else:
+        assert (dst, src) in _ALU_PAIRS, "ALU operands: X,Y  Y,X  X,ISR  X,OSR"
+        form = _ALU_PAIRS[(dst, src)]
+    return encode(OP_MOV, 4, (op << 2) | form, ds(delay, side))
+
+
+def add(dst=X, src=Y, **kw): return alu(ALU_ADD, dst, src, **kw)
+def sub(dst=X, src=Y, **kw): return alu(ALU_SUB, dst, src, **kw)
+def and_(dst=X, src=Y, **kw): return alu(ALU_AND, dst, src, **kw)
+def or_(dst=X, src=Y, **kw): return alu(ALU_OR, dst, src, **kw)
+def xor(dst=X, src=Y, **kw): return alu(ALU_XOR, dst, src, **kw)
+def cmp(dst=X, src=Y, **kw): return alu(ALU_CMP, dst, src, **kw)
+def inc(reg=X, **kw): return alu(ALU_INC, reg, **kw)
+def dec(reg=X, **kw): return alu(ALU_DEC, reg, **kw)
+
+
+# SKIP cond: skip the next instruction if the flags say so (after CMP d, s:
+# EQ d == s, NE, GE d >= s, LT d < s, GT d > s, LE d <= s; unsigned)
+SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC, SKIP_GT, SKIP_LE, SKIP_ALWAYS, SKIP_NEVER = range(8)
+SKIP_EQ, SKIP_NE, SKIP_GE, SKIP_LT = SKIP_Z, SKIP_NZ, SKIP_C, SKIP_NC
+
+
+SKIP_T, SKIP_NT = 8, 9  # the timeout ran out (T) / didn't (see tmo())
+
+
+def skip(cond, delay=0, side=None):
+    return encode(OP_IRQ, 0b111, cond & 0xF if cond >= 8 else cond & 7, ds(delay, side))
+
+
+# Extension instructions: PUSH / PULL encoding with bit 4 set; [7:5] the
+# operation, [3:0] its argument. RP2040's PUSH / PULL leave bits 4:0 at 0.
+EXT_EDGE, EXT_ANY, EXT_TMO, EXT_TIME, EXT_MATCH, EXT_LOAD, EXT_STORE, EXT_PEEK = range(8)
+ANY_EVENTS, ANY_PINS_HIGH, ANY_PINS_LOW, ANY_IRQS = range(4)  # wait_any() sources
+
+
+def ext(op, arg=0, delay=0, side=None):
+    return encode(OP_PUSH, op, 16 | (arg & 15), ds(delay, side))
+
+
+def wait_edge(rising, pin, delay=0, side=None):
+    """WAIT EDGE: stall until pin goes high (rising) or low, having been the
+    other way the cycle before: an edge, not a level."""
+    return ext(EXT_EDGE, (8 if rising else 0) | (pin & 7), delay, side)
+
+
+def wait_any(src, clear=False, delay=0, side=None):
+    """WAIT ANY: stall until any bit of the mask in X is set in src (ANY_EVENTS:
+    the global event flags; ANY_PINS_HIGH / ANY_PINS_LOW: the pins; ANY_IRQS:
+    the block's IRQ flags); then X = those bits. clear: also clear the event /
+    IRQ flags that fired. A timeout leaves X = 0."""
+    return ext(EXT_ANY, (4 if clear else 0) | (src & 3), delay, side)
+
+
+def tmo(arm=True, delay=0, side=None):
+    """TMO 1 starts the timeout (cmd_timeout()); when it runs out, T is set and
+    any WAIT, blocking PUSH / PULL, WAIT EDGE / ANY or PEEK goes on without its
+    effect instead of stalling. SKIP T / NT test it. TMO 0 stops it; both clear T."""
+    return ext(EXT_TMO, 1 if arm else 0, delay, side)
+
+
+def time16(delay=0, side=None):
+    """{Y, X} = the timer, 16 bits, which restarts (like IN TIMER)."""
+    return ext(EXT_TIME, 0, delay, side)
+
+
+def match(clear=False, delay=0, side=None):
+    """Run the matcher on ISR without pushing it: Z = a rule hit, C = one
+    tripped (SKIP tests them). clear: then empty ISR."""
+    return ext(EXT_MATCH, 1 if clear else 0, delay, side)
+
+
+def mem_load(dest=OSR, inc=False, delay=0, side=None):
+    """LOAD: OSR (or ISR, full) = data memory byte {Y[2:0], X}; inc: then {Y, X} += 1.
+    Takes 3 cycles when the memory is free."""
+    assert dest in (OSR, ISR)
+    return ext(EXT_LOAD, (2 if dest == ISR else 0) | (1 if inc else 0), delay, side)
+
+
+def mem_store(src=ISR, inc=False, delay=0, side=None):
+    """STORE: data memory byte {Y[2:0], X} = ISR (or OSR); inc: then {Y, X} += 1."""
+    assert src in (OSR, ISR)
+    return ext(EXT_STORE, (2 if src == OSR else 0) | (1 if inc else 0), delay, side)
+
+
+def peek(dest=X, block=True, delay=0, side=None):
+    """dest (X, Y, ISR or OSR) = the byte the next PULL would take, which
+    stays. block=False: if there is none, go on and leave dest alone."""
+    return ext(EXT_PEEK, {X: 0, Y: 1, ISR: 2, OSR: 3}[dest] | (0 if block else 4), delay, side)
+
+
 def set_osr(value, side=None):
     """SET OSR, imm8 (OSR full): the delay field carries the top 3 bits, so no delay."""
     field = (value >> 5) & 7
@@ -409,14 +699,14 @@ def padded(program):
     return program + [jmp(i) for i in range(len(program), IMEM_DEPTH)]
 
 
-IMEM_BANKS = 4  # 128 words: four banks of 32
+IMEM_BANKS = 8  # 256 words: eight banks of 32
 
 
 def far_code(bank, pc):
     """SET X value for a far jump with MOV PC, ::X to word pc (0, 8, 16 or 24) of bank."""
     assert pc % 8 == 0, "MOV PC, ::X reaches words 0, 8, 16 and 24 of a bank"
-    addr = (bank << 5) | pc  # bits 6:3 come from X bits 1:4
-    return sum(((addr >> (6 - i)) & 1) << (i + 1) for i in range(4))
+    addr = (bank << 5) | pc  # bits 7:3 come from X bits 0:4
+    return sum(((addr >> (7 - i)) & 1) << i for i in range(5))
 
 
 class Asm:
@@ -704,10 +994,13 @@ def i2c_decode(rx_bytes, n_writes, n_reads=0):
 # 8N1 receiver on ui[0]. Configure with cmd_bitclk(cycles_per_bit, resync_pin=0):
 # the bit clock re-aligns on every edge, so the sender's clock may be several
 # percent off.
+# While idle it re-aligns (dropping held strobes) every other cycle, so the
+# start bit's own edge re-alignment is the last one: re-aligning again after
+# seeing the edge would put every sample one cycle later.
 UART_RX_BITCLK = [
-    wait(0, 0),                 # 0: start bit edge
-    wait_bit(realign=True),     # 1: next strobe: the middle of the start bit
-    wait_bit(),                 # 2
+    wait_bit(realign=True),     # 0: idle: drop held strobes
+    jmp(0, PIN0),               # 1: line still high: keep waiting for the start bit
+    wait_bit(),                 # 2: middle of the start bit
     set_(X, 7),                 # 3
     wait_bit(),                 # 4: middle of a data bit
     in_(PINS, 1),               # 5: (IN shifts left, so the byte arrives reversed)
@@ -715,8 +1008,247 @@ UART_RX_BITCLK = [
     mov(ISR, ISR, MOV_BITREV),  # 7: LSB first -> normal bit order
     push(blk=0),                # 8
     wait_bit(),                 # 9: middle of the stop bit
-    jmp(0),                     # 10
+    wait(1, 0),                 # 10: line back at mark (a stop bit held low is not a start)
+    jmp(0),                     # 11
 ]
+
+# ---------------------------------------------------------------------------
+# UART frame formats other than 8N1: 5-9 data bits, parity N/E/O/M/S, 1, 1.5
+# or 2 stop bits ("7N2", "9N1", "8E1", "5O1.5"), 1 bit = 10 clk. The host does
+# the parity: the chip moves bits, and parity is a property of the data.
+# ---------------------------------------------------------------------------
+
+
+def uart_format(fmt):
+    """"7N2" -> (data bits, parity letter, stop bits)."""
+    fmt = fmt.upper()
+    data, parity, stop = int(fmt[0]), fmt[1], float(fmt[2:])
+    assert 5 <= data <= 9, "5 to 9 data bits"
+    assert parity in "NEOMS", "parity N, E, O, M(ark) or S(pace)"
+    assert stop in (1, 1.5, 2), "1, 1.5 or 2 stop bits (0 leaves no idle level to find the next start bit)"
+    return data, parity, stop
+
+
+def _uart_nbits(fmt):
+    data, parity, _ = uart_format(fmt)
+    return data + (parity != "N")  # bits after the start bit, before the stop bit
+
+
+def _uart_parity(value, data, parity):
+    ones = bin(value & ((1 << data) - 1)).count("1")
+    return {"E": ones & 1, "O": 1 - (ones & 1), "M": 1, "S": 0}[parity]
+
+
+def _delay_words(cycles, first, last_jmp):
+    """Words lasting `cycles` cycles in all (2-24): first(delay), any NOPs,
+    then last_jmp(delay); each word lasts 1-8 cycles."""
+    chunks, left = [], cycles
+    while left > 0:
+        chunks.append(min(8, left))
+        left -= chunks[-1]
+    if len(chunks) == 1:  # first and last_jmp both needed
+        chunks = [chunks[0] - 1, 1]
+    words = [first(chunks[0] - 1)]
+    words += [mov(NULL, NULL, delay=c - 1) for c in chunks[1:-1]]
+    return words + [last_jmp(chunks[-1] - 1)]
+
+
+def uart_tx_program(fmt="8N1"):
+    """Transmitter for any frame format, on uo[0]. Host: write uart_tx_bytes().
+    Formats with more than 8 bits after the start bit (9 data bits, or 8 plus
+    parity) take two FIFO bytes per character; keep the FIFO fed (the second
+    is pulled mid-character)."""
+    n = _uart_nbits(fmt)
+    stop_cycles = round(uart_format(fmt)[2] * BIT_CYCLES)
+    prog = [
+        set_(PINS, 1),               # 0: idle high
+        pull(),                      # 1: next character (bits 0-7)
+        set_(PINS, 0, delay=7),      # 2: start bit: 8 cycles here + 2 below
+        set_(Y, n - 1),              # 3
+        pull(ife=1),                 # 4: bits 8-9 of a long character (1 cycle,
+        out(PINS, 1, delay=7),       # 5:   counted in the bit before): data or
+        jmp(4, Y_DEC),               # 6:   parity bit, LSB first, 10 cycles each
+        mov(NULL, NULL),             # 7: the last bit's 10th cycle (no PULL IfE)
+    ]
+    # stop: SET PINS 1, NOPs, JMP 1, then PULL's cycle: stop_cycles in all
+    prog += _delay_words(stop_cycles - 1, lambda d: set_(PINS, 1, delay=d), lambda d: jmp(1, delay=d))
+    return prog
+
+
+def uart_rx_program(fmt="8N1"):
+    """Receiver for any frame format, on ui[0]. Samples each bit in its middle,
+    including the first stop bit, so the host can check parity and framing.
+    Pushes ceil((n + 1) / 8) bytes per character, n = data + parity bits
+    (decode with uart_rx_decode()); back-to-back characters are fine."""
+    n = _uart_nbits(fmt)
+    return [
+        wait(0, 0),                  # 0: start bit
+        set_(Y, n - 1, delay=7),     # 1
+        mov(ISR, NULL, delay=2),     # 2: middle of bit 0 is 12 cycles after WAIT completes
+        in_(PINS, 1, delay=7),       # 3: sample (first bit ends up highest)
+        push(iff=1, blk=0),          # 4: every 8 bits -> RX FIFO
+        jmp(3, Y_DEC),               # 5: 10 cycles per bit
+        in_(PINS, 1),                # 6: the middle of the stop bit
+        push(blk=0),                 # 7: the rest (1-8 bits; count back to 0)
+        wait(1, 0),                  # 8: a 0 stop bit (break, framing error): wait for idle
+        jmp(0),                      # 9
+    ]
+
+
+def uart_tx_bytes(chars, fmt="8N1"):
+    """TX FIFO bytes for uart_tx_program(fmt): each character's data bits and
+    parity bit, LSB first, in one byte, or two when there are more than 8."""
+    data, parity, _ = uart_format(fmt)
+    out_ = []
+    for c in chars:
+        v = c & ((1 << data) - 1)
+        if parity != "N":
+            v |= _uart_parity(c, data, parity) << data
+        out_.append(v & 0xFF)
+        if data + (parity != "N") > 8:
+            out_.append(v >> 8)
+    return out_
+
+
+def uart_rx_count(nchars, fmt="8N1"):
+    """RX FIFO bytes uart_rx_program(fmt) pushes for nchars characters."""
+    return nchars * ((_uart_nbits(fmt) + 1 + 7) // 8)
+
+
+def uart_rx_decode(rx_bytes, fmt="8N1"):
+    """[(value, parity_ok, stop_ok)] from uart_rx_program(fmt)'s RX bytes."""
+    data, parity, _ = uart_format(fmt)
+    m = _uart_nbits(fmt) + 1  # bits sampled per character
+    per = (m + 7) // 8
+    assert len(rx_bytes) % per == 0, "a whole number of characters"
+    chars = []
+    for i in range(0, len(rx_bytes), per):
+        bits = []
+        chunk = rx_bytes[i:i + per]
+        for k, byte in enumerate(chunk):
+            nb = 8 if k < per - 1 else m - 8 * (per - 1)
+            bits += [(byte >> j) & 1 for j in range(nb - 1, -1, -1)]  # first sampled is highest
+        value = sum(b << j for j, b in enumerate(bits[:data]))
+        par_ok = parity == "N" or bits[data] == _uart_parity(value, data, parity)
+        chars.append((value, par_ok, bits[-1] == 1))
+    return chars
+
+
+# ---------------------------------------------------------------------------
+# Driver helpers. A driver operation is a generator that yields SPI
+# transactions (byte lists) and is sent each reply, so one driver runs from
+# cocotb (arun), the JTAG rig or an ESP32 (run).
+# ---------------------------------------------------------------------------
+
+
+def run(gen, xfer):
+    """Drive a generator with a blocking xfer(bytes) -> reply bytes."""
+    try:
+        tx = next(gen)
+        while True:
+            tx = gen.send(xfer(tx))
+    except StopIteration as e:
+        return e.value
+
+
+async def arun(gen, xfer):
+    """The same with an async xfer (cocotb)."""
+    try:
+        tx = next(gen)
+        while True:
+            tx = gen.send(await xfer(tx))
+    except StopIteration as e:
+        return e.value
+
+
+def fifo_stream(tx=(), n_rx=0, polls=5000):
+    """Feed the selected state machine's TX FIFO and drain its RX FIFO until
+    all of tx is written and n_rx bytes are read. Writes only while there is
+    room and reads only while there is data, so nothing is lost."""
+    tx, rx = list(tx), []
+    for _ in range(polls):
+        if not tx and len(rx) >= n_rx:
+            return rx
+        st = (yield cmd_status())[0]
+        if st & (ST_TX_OVF | ST_RX_UDF):
+            raise RuntimeError("FIFO error, status 0x%02x" % st)
+        if tx and not st & ST_TX_FULL:
+            k = min(len(tx), FIFO_DEPTH if st & ST_TX_EMPTY else 1)
+            yield cmd_write_tx(tx[:k])
+            tx = tx[k:]
+        if len(rx) < n_rx and not st & ST_RX_EMPTY:
+            rx += (yield cmd_read_rx(1))[1:]
+    raise TimeoutError("%d TX bytes unsent, %d/%d RX bytes read" % (len(tx), len(rx), n_rx))
+
+
+def fifo_preload(frame):
+    """Halt, fill the TX FIFO, resume: the program starts with the whole frame
+    queued, so its timing doesn't depend on the host. Returns what didn't fit."""
+    yield cmd_ctrl(0)
+    yield cmd_write_tx(frame[:FIFO_DEPTH])
+    yield cmd_ctrl(CTRL_RUN)
+    return list(frame[FIFO_DEPTH:])
+
+
+def read_all(limit=64):
+    """Whatever the selected state machine's RX FIFO holds (up to limit bytes)."""
+    out_ = []
+    for _ in range(limit):
+        if (yield cmd_status())[0] & ST_RX_EMPTY:
+            break
+        out_ += (yield cmd_read_rx(1))[1:]
+    return out_
+
+
+def load(program, sm=SM0, base=0, txn=False, run_=True):
+    """Halt, reset and flush state machine sm, write its program (a word list
+    for its home bank, or an Asm spanning banks of its block), set its pin
+    base and start it from its home bank's word 0 (unless run_ is False)."""
+    yield cmd_select(sm)
+    yield cmd_ctrl(CTRL_SM_RST | CTRL_FIFO_CLR)
+    home = 0 if sm in (SM0, SM2) else 1
+    banks = program.assemble() if isinstance(program, Asm) else {home: padded(program)}
+    for b in sorted(banks):
+        yield cmd_smcfg(base=base, bank=b, txn=txn)
+        yield cmd_write_imem(0, banks[b])
+    yield cmd_smcfg(base=base, bank=home if home in banks else min(banks), txn=txn)
+    yield cmd_ctrl(CTRL_SM_RST | (CTRL_RUN if run_ else 0))
+
+
+def exec_(*instrs):
+    """EXEC each instruction on the selected state machine(s), in order."""
+    for i in instrs:
+        yield cmd_exec(i)
+
+
+def rev8(v):
+    """Bit-reverse a byte (IN shifts left, so the first bit in lands in bit 7)."""
+    return int("{:08b}".format(v & 0xFF)[::-1], 2)
+
+
+def bits_lsb(data, n=None):
+    """Bytes -> bits, LSB of each byte first (n: keep only the first n)."""
+    bits = [(b >> i) & 1 for b in data for i in range(8)]
+    return bits if n is None else bits[:n]
+
+
+def pack_lsb(bits):
+    """Bits -> bytes, first bit in bit 0 (OUT shifts right)."""
+    return [sum(b << i for i, b in enumerate(bits[k:k + 8])) for k in range(0, len(bits), 8)]
+
+
+def unpack_in(rx_bytes, nbits):
+    """Bits sampled by a program that pushes every 8 IN PINS, 1 and then
+    flushes the rest: full bytes have the first bit in bit 7, the last byte
+    holds the remaining 1-8 bits in its low bits."""
+    full = (nbits - 1) // 8
+    bits = []
+    for b in rx_bytes[:full]:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    rest = nbits - 8 * full
+    last = rx_bytes[full]
+    return bits + [(last >> i) & 1 for i in range(rest - 1, -1, -1)]
+
 
 PROGRAMS = {
     "uart_tx": UART_TX,

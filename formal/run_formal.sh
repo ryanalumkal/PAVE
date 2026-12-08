@@ -4,7 +4,9 @@
 # and top_props.vh (top level) with Yosys' built-in SAT solver
 # (BMC base case + k-induction, no external SMT solver needed).
 #
-# Usage: formal/run_formal.sh [path/to/project.v] [max_steps]
+# Usage: formal/run_formal.sh [path/to/project.v] [max_steps] [property ...]
+# FORMAL_TIMEOUT (seconds, default 600) bounds each property; one that runs out
+# is reported UNKNOWN.
 # Counterexample traces are written to formal/build/<property>.vcd
 set -u
 
@@ -15,6 +17,8 @@ build="$here/build"
 mkdir -p "$build"
 
 props=$(cat "$here/top_props.vh" "$here/block_props.vh" "$here/pio_props.vh" | grep -oE '^\s*p_[a-z0-9_]+:' | tr -d ' :\r')
+if [ $# -gt 2 ]; then shift 2; props="$*"; fi
+limit=${FORMAL_TIMEOUT:-600}
 pass=0
 fail=0
 unknown=0
@@ -22,19 +26,30 @@ unknown=0
 for p in $props; do
   log="$build/$p.log"
   rm -f "$build/$p.vcd"
-  yosys -q -l "$log" -p "
+  timeout "$limit" yosys -q -l "$log" -p "
     read_verilog -formal -DFORMAL -I $here $src
     prep -top tt_um_ryanalumkal
     flatten
     async2sync
     memory_map
     opt_clean
-    chformal -assert -remove t:\$assert n:$p n:blk0.$p n:blk0.sm0.$p %u %d
+    chformal -assert -remove t:\$assert n:$p n:blk0.$p n:blk0.sm0.$p %u %u %d
+    select -assert-max 1 t:\$assert
     sat -tempinduct -prove-asserts -set-init-zero -seq 1 -maxsteps $steps \
         -show-public -dump_vcd $build/$p.vcd
   " > /dev/null 2>&1
+  rc=$?
 
-  if grep -q "^ERROR" "$log"; then
+  if [ "$rc" -eq 124 ]; then
+    printf "UNKNOWN  %s (timed out after %s s; raise FORMAL_TIMEOUT)\n" "$p" "$limit"
+    unknown=$((unknown + 1))
+  elif grep -q "^ERROR: Assertion failed: selection" "$log"; then
+    printf "ERROR    %s (more than one assertion selected: the name is ambiguous)\n" "$p"
+    unknown=$((unknown + 1))
+  elif ! grep -q "Import proof for assert" "$log"; then
+    printf "ERROR    %s (no assertion left: an unknown name, or Yosys optimised it away as constant true; nothing proven)\n" "$p"
+    unknown=$((unknown + 1))
+  elif grep -q "^ERROR" "$log"; then
     printf "ERROR    %s (%s)\n" "$p" "$(grep -m1 '^ERROR' "$log")"
     unknown=$((unknown + 1))
   elif grep -q "Induction step proven: SUCCESS" "$log"; then

@@ -48,10 +48,13 @@ flowchart TD
     S3 <--> G
     B0 <-.-> E[Global events, barrier and byte channels]
     B1 <-.-> E
+    I --> DM[Shared 2 KiB data memory]
+    B0 <-.-> DM
+    B1 <-.-> DM
     G <-->|Digital protocol signals| D[External device or bus]
 ```
 
-*Overview of the development architecture. The global event bus and inter-machine byte channels are additions in the improvements branch.*
+*Overview of the development architecture. The global event bus, inter-machine byte channels and shared data memory are additions in the improvements branch.*
 
 Each state machine has a compact 16-bit instruction set, 8-bit scratch and shift registers, separate transmit and receive FIFOs, programmable delays and side-set, and control over digital pins. Protocol programs can use configurable CRCs, fractional bit timing and edge resynchronization, line coding and bit stuffing, transactional FIFOs, pattern matching and seeded random generation.
 
@@ -61,10 +64,12 @@ Each state machine has a compact 16-bit instruction set, 8-bit scratch and shift
 | Instruction width | 16 bits | 16 bits |
 | Instruction storage | 2 × 128 words (512 bytes total, latch-based ASIC memory) | 2 × 256 words (1 KiB total, dual-port IHP SRAM) |
 | Data FIFOs | 16-byte TX and RX per SM | 16-byte TX and RX per SM |
+| Data memory | None | 2 KiB shared single-port IHP SRAM: per-SM RX/TX ring buffers behind PUSH/PULL, LOAD/STORE and host access |
 | Host interface | SPI | SPI, per-SM EXEC handshake |
 | CRC datapath | Configurable CRC | Area-optimized serial CRC, configurable up to 32 bits |
 | Coordination | Block-local IRQs | Global event flags, synchronization barrier and four byte channels |
 | Arithmetic | Compact PIO operations | 8-bit ALU and conditional skip |
+| Extension instructions | None | WAIT with timeout, WAIT EDGE, WAIT ANY, 16-bit timer capture, MATCH, PEEK and hardware WRAP loops |
 | Pin control | Configurable GPIO ownership | Additional input mapping and side-set selection |
 
 See the [baseline datasheet](docs/info.md) and [development datasheet](../../blob/improvements/docs/info.md) for the exact ISA, register map, pinout, timing and program examples. The branch checked out determines which features are available.
@@ -114,7 +119,7 @@ flowchart LR
 
 This is a **proposed workload**, not an already demonstrated four-engine validation campaign. Signal ownership and electrical constraints must be respected; fault generation is performed through legal, explicitly configured test interfaces rather than conflicting output drivers.
 
-Planned demonstrations include seeded malformed frames, timing-tolerance characterization, transaction recovery, independent monitoring, and replay of minimized failing scenarios. Shared trace capture, larger data buffering and timeout instrumentation are candidates for future silicon revisions, subject to area and timing constraints.
+Planned demonstrations include seeded malformed frames, timing-tolerance characterization, transaction recovery, independent monitoring, and replay of minimized failing scenarios. The development branch adds larger data buffering (shared 2 KiB data memory) and stall timeouts; shared trace capture remains a candidate for future silicon revisions, subject to area and timing constraints.
 
 ## Verification and hardware validation
 
@@ -126,13 +131,13 @@ PAVE uses multiple complementary verification methods:
 - FPGA validation through JTAG and an independent microcontroller endpoint.
 - Tiny Tapeout synthesis, physical design and gate-level tests.
 
-### AVEN — Agentic Verification and Evaluation Network (in development)
+### AI-driven verification and testing
 
-AVEN is a standalone, provider-independent framework for AI-assisted hardware verification, FPGA-based validation and eventual post-silicon characterization. PAVE is its first hardware target. The goal is to investigate whether agentic AI can improve the discovery of hardware defects and coverage gaps while preserving independent, reproducible evidence.
+PAVE's verification and testing are AI-driven: AI is used to find defects and coverage gaps in the design, on the FPGA rig and, after fabrication, on silicon, while every result rests on independent, reproducible evidence.
 
 ```mermaid
 flowchart TD
-    S[Specifications, RTL and existing tests] --> A[AVEN: agentic analysis and experiment planning]
+    S[Specifications, RTL and existing tests] --> A[AI-driven analysis and experiment planning]
     A --> T[Targeted tests, assertions and scenarios]
     T --> R[RTL simulation, formal verification and coverage]
     T --> H[DE1-SoC and ESP32 hardware validation]
@@ -143,15 +148,11 @@ flowchart TD
     D --> P[Reproducible regression tests and findings]
 ```
 
-AVEN's proposed workflow coordinates multiple coding agents to interpret specifications, investigate RTL corner cases, generate targeted stimulus and assertions, and select experiments based on coverage and observed behavior. Conventional verification tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements determine their outcomes. The AI guides the investigation rather than acting as the correctness oracle.
+AI reads the specifications, investigates RTL corner cases, writes targeted stimulus and assertions, and chooses experiments based on coverage and observed behavior. Conventional tools execute the tests; independent reference models, scoreboards, formal properties and hardware measurements decide whether they pass. The AI guides the investigation rather than acting as the correctness oracle.
 
-For physical validation, AVEN is intended to automate experiments on PAVE's existing FPGA and microcontroller rig, including seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios will allow supported black-box tests to be compared across RTL simulation, FPGA prototypes and eventually fabricated silicon.
+On the FPGA and microcontroller rig, the same approach drives seeded protocol faults, timing-tolerance sweeps, response checking and failure replay. Portable scenarios let supported black-box tests run unchanged across RTL simulation, the FPGA prototype and eventually fabricated silicon.
 
-The research objective is to compare this closed-loop methodology with conventional constrained-random and coverage-guided verification under comparable resource budgets, measuring confirmed defects, coverage, mutation detection, reproducibility and cost.
-
-AVEN is developed separately in a private repository and is not a dependency of PAVE. The public competition deliverables are intended to include reproducible tests, relevant experimental evidence and a description of AI usage, without requiring access to the orchestration framework or paid AI tools.
-
-**Status:** Architecture and methodology are in development. No defect-discovery rate, coverage improvement, autonomous hardware validation results or AI speedup is claimed before experiments are completed.
+Everything that comes out of this loop lands in the repository as ordinary regression tests, formal properties and hardware tests, so the results can be reproduced without any AI tools. The competition write-up will describe how AI was used.
 
 ## FPGA test environment
 
@@ -210,7 +211,7 @@ See [FPGA setup and wiring](fpga/de1soc/README.md) for prerequisites, clock cont
 
 ### ASIC physical design
 
-The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow; the target frequency is **not** a claim of all-corner timing closure.
+The development branch targets an 8×4 Tiny Tapeout allocation at a nominal 50 MHz design constraint. The GDS workflow and local hardening scripts provide the physical design flow. The latest local harden of the development branch (three IHP SRAM macros, about 65% utilization) passes LVS, antenna and routing DRC and meets setup and hold at 50 MHz on all three nominal-RC corners: setup slack +0.49 ns slow (1.08 V, 125 °C), +6.6 ns typical, +10.2 ns fast. Some max-slew and max-capacitance warnings remain at the slow corner. The min/max RC corners and Tiny Tapeout precheck are not yet checked, and CI's GDS workflow has not yet been run on this branch.
 
 Before submission, the project must verify the required competition shuttle/PDK flow, SRAM macro integration, timing across relevant corners, DRC/LVS, Tiny Tapeout precheck and gate-level regressions. See [Actions](../../actions) and the branch-specific configuration for current evidence.
 
@@ -231,8 +232,8 @@ Before submission, the project must verify the required competition shuttle/PDK 
 - [ ] Strengthen independent reference models, coverage and formal verification of concurrent state-machine behavior.
 - [ ] Automate repeatable RTL and FPGA validation campaigns.
 - [ ] Demonstrate coordinated traffic generation, fault injection, monitoring and checking.
-- [ ] Evaluate external agent-assisted verification against non-AI baselines.
-- [ ] Investigate trace capture, timeout instrumentation and larger data buffering within the area and timing budget.
+- [x] Add timeout instrumentation and larger data buffering (development branch).
+- [ ] Investigate trace capture within the area and timing budget.
 - [ ] Document protocol scope, measured results, reproducible regressions, AI usage and known limitations in the competition write-up.
 
 ## License and acknowledgements

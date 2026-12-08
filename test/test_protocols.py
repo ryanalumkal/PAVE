@@ -304,6 +304,28 @@ async def test_i2c_controller_long_write(dut):
 
 
 @cocotb.test()
+async def test_i2c_controller_exact_bytes(dut):
+    """8 bytes is 72 bits, a whole number of RX bytes: the controller returns
+    exactly 9 bytes of samples (no extra flush byte), so the next transaction
+    starts clean. Then a read right after it."""
+    tb = dut
+    a, _ = await setup(tb)
+    target = I2cTargetModel(tb.clk, lambda: scl_of_a(tb), lambda: sda_of(tb), pull_sda(tb),
+                            address=ADDR, read_data=[0x3C])
+    cocotb.start_soon(target.run())
+    await start(a, P.I2C_CONTROLLER)
+    payload = [0x10, 0x00, 0xFF, 0x80, 0x01, 0x7E, 0xC3]
+    acks, _ = await i2c_transaction(a, [ADDR << 1] + payload)
+    assert acks == [True] * 8
+    await wait_idle(tb.clk, 2 * BIT)
+    assert await spi_status(a) & P.ST_RX_EMPTY, "a stray byte is left in the RX FIFO"
+    acks, data = await i2c_transaction(a, [(ADDR << 1) | 1], reads=1)
+    assert acks == [True] and data == [0x3C]
+    assert target.writes == [payload]
+    no_errors(target)
+
+
+@cocotb.test()
 async def test_i2c_target(dut):
     """I2C_TARGET receives from a software controller and ACKs every byte. It finds
     each STOP on its own: no re-arming between transactions."""
@@ -415,3 +437,66 @@ async def test_uart_rx_bitclk(dut):
                 await Timer(bit_ps, unit="ps")
         got = await stream(a, n_rx=len(data))
         assert got == data, f"rate error {err:+.0%}: received {got}"
+
+
+@cocotb.test()
+async def test_uart_rx_bitclk_bad_stop_bit(dut):
+    """UART_RX_BITCLK after frames whose stop bit is low (framing errors), each
+    followed by a single bit of idle: it must wait for the line to return high
+    before looking for the next start bit, so the frames that follow arrive
+    intact. A bad frame's data bits are still pushed (there is no framing-error
+    status). 0x00 with a low stop bit is a 10-bit break."""
+    from cocotb.triggers import Timer
+
+    from spi_host import spi_transfer
+
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 0, 1)
+    cycles = 37.5
+    await spi_transfer(a, P.cmd_bitclk(cycles, resync_pin=0))
+    await start(a, P.UART_RX_BITCLK)
+    bit_ps = int(cycles * 10_000)  # clk is 10 ns
+
+    async def send(byte, stop=1):
+        for b in [0] + [(byte >> i) & 1 for i in range(8)] + [stop]:
+            set_bit(tb.a_ui_ext, 0, b)
+            await Timer(bit_ps, unit="ps")
+        if not stop:  # one bit of idle, the least a sender can give
+            set_bit(tb.a_ui_ext, 0, 1)
+            await Timer(bit_ps, unit="ps")
+
+    frames = [(0x55, 1), (0xA5, 0), (0x3C, 1), (0x00, 0), (0x81, 1), (0x7E, 1)]
+    for byte, stop in frames:
+        await send(byte, stop)
+    got = await stream(a, n_rx=len(frames))
+    assert got == [byte for byte, _ in frames], f"received {[hex(x) for x in got]}"
+
+
+@cocotb.test()
+async def test_uart_rx_bitclk_low_cycles_per_bit(dut):
+    """UART_RX_BITCLK at 10 cycles per bit, from senders 2% fast and 2% slow.
+    Bytes with no edges after the start bit (0x00, 0x80) are sampled from the start
+    edge alone: the program must not re-align after the hardware already has, or every
+    sample lands one cycle (a tenth of a bit) late and a fast sender's 0x00 reads 0x80
+    (that version handled senders at most 1% fast at this rate; this one 2.5%)."""
+    from cocotb.triggers import Timer
+
+    from spi_host import spi_transfer
+
+    tb = dut
+    a, _ = await setup(tb)
+    set_bit(tb.a_ui_ext, 0, 1)
+    cycles = 10
+    await spi_transfer(a, P.cmd_bitclk(cycles, resync_pin=0))
+    await start(a, P.UART_RX_BITCLK)
+    data = [0x74, 0x00, 0x80, 0x01]
+    for err in (+0.02, -0.02):
+        bit_ps = int(cycles * 10_000 / (1 + err))  # clk is 10 ns
+        for byte in data:
+            for b in [0] + [(byte >> i) & 1 for i in range(8)] + [1]:
+                set_bit(tb.a_ui_ext, 0, b)
+                await Timer(bit_ps, unit="ps")
+            await Timer(4 * bit_ps, unit="ps")  # idle: time to drain the RX FIFO
+        got = await stream(a, n_rx=len(data))
+        assert got == data, f"rate error {err:+.1%}: received {[hex(x) for x in got]}"

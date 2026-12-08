@@ -113,6 +113,15 @@ fpga/de1soc/jtag_test.py
 | `test_usb_enumeration` | Chip A, as USB host, runs GET_DESCRIPTOR and SET_ADDRESS on chip B, as USB device, over the internal USB bus. Skipped unless `SW[1:0]` is `10` or `11` |
 | `test_can_two_chips` | CAN programs ([canpio.py](../../host/canpio.py)) on both chips over the shared SDA line: frames each way, with stuff bits and a remote frame, ACKed by the other chip. 500 kbit/s (10 kbit/s below 12.5 MHz) |
 | `test_can_arbitration` | Both chips start a frame at once (10 bit/s, so the JTAG host can line them up): the lower ID wins arbitration and the other chip retries after it |
+| `test_usb_and_can_together` | USB in block 0 and CAN in block 1 of both chips at once |
+| `test_i2c_long_and_exact_bytes` | I2C writes of 8 bytes (72 bits: a whole number of RX bytes) and 14 bytes, with no stray RX bytes left (link 1) |
+| `test_uart_formats` | Chip A to chip B in 7N2, 9N1, 8E1, 7O1, 5N1.5, 9E2, 6M1 and 8S2 (link 2) |
+| `test_jtag_two_chips` | Chip A's JTAG controller drives chip B's TAP emulator: IDCODE, IR capture, a DR both ways, a scan through Pause-DR (link 3) |
+| `test_swd_two_chips` | Chip A's SWD host and chip B's SWD target: JTAG-to-SWD, line reset, a DP read, an AP write and read (link 1) |
+| `test_ps2_two_chips` | Chip A as a PS/2 keyboard, chip B as the host, at a 12.5 kHz clock: scan codes, then ACKed commands (link 1; chip A reads CLK on `A_UI1`, which its pull-up holds high) |
+| `test_eth_two_chips` | Manchester-coded Ethernet frames, chip A to chip B: a short frame at clk/20 per bit, a bad FCS, and a 64-byte frame as fast as the JTAG host can stream it (link 2). The full frame skips if the JTAG host is too slow for the clock: use `SW[1:0]` = `00` |
+
+`jtag_test.py name...` runs only the tests whose names contain one of the words given.
 
 The script runs `quartus_stp` as a Tcl shell. A full run takes about 7 seconds at any `SW[1:0]` setting.
 The script also connects the USB bus itself (source bit 8), so `SW[2]` can stay off.

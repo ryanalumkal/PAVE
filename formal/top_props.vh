@@ -7,6 +7,7 @@
   reg        f_live_q;   // f_live held at the last edge too
   reg [7:0]  f_ui_q1, f_ui_q2;   // ui_in one and two edges ago
   reg [3:0]  f_pad_q1, f_pad_q2; // pad inputs (uio_in[4:7]) one and two edges ago
+  reg [3:0]  f_mem_rd;  // data memory read grants at the last edge
   // No async reset at or since the last clock edge
   wire       f_live = f_past_valid && f_rst_n_q && rst_n;
 
@@ -18,6 +19,7 @@
     f_ui_q2      <= f_ui_q1;
     f_pad_q1     <= pad_in;
     f_pad_q2     <= f_pad_q1;
+    f_mem_rd     <= mem_gnt & ~mem_we;
   end
 
   // Pad mode of SM pin k (PINCFG) and the pad that carries it
@@ -33,6 +35,13 @@
   endfunction
 
   always @(*) begin
+    // ---- Data memory: one access a cycle, only to a state machine that asks,
+    //      and a read's byte comes back exactly one cycle after its grant ----
+    p_mem_one_grant: assert ((mem_gnt & (mem_gnt - 4'd1)) == 4'd0);
+    p_mem_gnt_requested: assert ((mem_gnt & ~mem_req) == 4'd0);
+    if (f_live)
+      p_mem_rvalid: assert (mem_rvalid == f_mem_rd);
+
     // ---- Pins / host interface -------------------------------------------
     // the SPI host pins never change; a pad that is OFF keeps its status output
     p_uio_oe_host_fixed: assert (uio_oe[3:0] == 4'b0100 &&
@@ -64,15 +73,11 @@
     if (f_live && f_live_q)
       p_sync_two_cycles: assert (ui_sync == f_ui_q2 && pad_sync == f_pad_q2);
 
-    // ---- Pin mapping: each physical pin shows its owner's pin (the blocks
-    //      rotate each state machine's pins by its pin base: block_props) ----
-    p_pin_map: assert (
-      uo_out[0] == ({owner_hi[0], owner_lo[0]} == 2'd0 ? out0[0] : {owner_hi[0], owner_lo[0]} == 2'd1 ? out1[0] :
-                    {owner_hi[0], owner_lo[0]} == 2'd2 ? out2[0] : out3[0]) &&
-      uo_out[5] == ({owner_hi[5], owner_lo[5]} == 2'd0 ? out0[5] : {owner_hi[5], owner_lo[5]} == 2'd1 ? out1[5] :
-                    {owner_hi[5], owner_lo[5]} == 2'd2 ? out2[5] : out3[5]) &&
-      pins_oe[2] == ({owner_hi[2], owner_lo[2]} == 2'd0 ? oe0[2] : {owner_hi[2], owner_lo[2]} == 2'd1 ? oe1[2] :
-                     {owner_hi[2], owner_lo[2]} == 2'd2 ? oe2[2] : oe3[2]));
+    // ---- Pin mapping: no property here. One restating the owner mux
+    //      (uo_out = out<owner>) is the RTL itself, so Yosys folds it to
+    //      constant true and there is nothing to prove; the mapping is
+    //      checked in simulation (test_blocks.py) and pin rotation in
+    //      block_props. ----
     if (!rst_n)
       p_reset_syncs: assert (ui_sync == 8'h00 && pad_sync == 4'hF && pincfg == 8'h02);
     if (!rst_n)
